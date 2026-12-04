@@ -119,6 +119,35 @@ def test_the_gate_module_collects_every_contract_test():
         )
 
 
+# cognee's bounded-reads suite (1.6.12), run by ``test_bounded_reads.py``.
+BOUNDED_READS_TESTS = frozenset(
+    """
+    test_counting_relations_stops_where_it_is_told_and_agrees_with_the_default
+    test_edges_between_two_sets_agree_with_the_default
+    """.split()
+)
+
+
+def test_the_bounded_reads_suite_is_the_one_we_signed_off():
+    """The same census for the second suite: a new case is new required behaviour."""
+    from cognee.tests.integration.infrastructure.graph import (
+        test_graph_bounded_reads_contract as bounded_upstream,
+    )
+
+    import test_bounded_reads as bounded_gate
+
+    found = frozenset(name for name in vars(bounded_upstream) if name.startswith("test_"))
+    assert found == BOUNDED_READS_TESTS, (
+        "cognee's bounded-reads suite has changed under the pin.\n"
+        f"  added:   {sorted(found - BOUNDED_READS_TESTS)}\n"
+        f"  removed: {sorted(BOUNDED_READS_TESTS - found)}"
+    )
+    for name in sorted(BOUNDED_READS_TESTS):
+        assert getattr(bounded_gate, name) is getattr(bounded_upstream, name)
+    assert bounded_gate.PROVIDERS == ["age"]
+    assert bounded_gate.adapter is not bounded_upstream.adapter
+
+
 def test_the_gate_runs_age_and_only_age():
     """The whole mechanism is one shadowed fixture; prove the shadow took.
 

@@ -119,6 +119,8 @@ def _workload(seed):
         "has_edge": lambda x: x.has_edge(a, b, "knows"),
         "has_edges": lambda x: x.has_edges([(a, b, "knows", {})]),
         "get_edges": lambda x: x.get_edges(a),
+        "count_relations": lambda x: x.count_relations([a, b, str(uuid4())], 2),
+        "get_edges_between": lambda x: x.get_edges_between([a], [b, c, str(uuid4())]),
         "attach_node_source_refs": lambda x: x.attach_node_source_refs([a], [key], run_id),
         "attach_edge_source_refs": lambda x: x.attach_edge_source_refs([edge], [key], run_id),
         "remove_node_source_refs": lambda x: x.remove_node_source_refs([c], [key]),
@@ -330,8 +332,8 @@ async def test_every_emitted_query_reads_its_labels_through_an_index(adapter, se
 
 
 def _data_statements(adapter, sent) -> list:
-    """The Cypher statements, the edge-id lookups (homelab#332 D5) and the edge-text
-    scan (cognee 1.6.11) of ``sent``."""
+    """The Cypher statements, the edge-id lookups (homelab#332 D5) the edge-text
+    scan (cognee 1.6.11) and the bounded reads (cognee 1.6.12) of ``sent``."""
     return [
         (sql, args)
         for sql, args in sent
@@ -342,6 +344,8 @@ def _data_statements(adapter, sent) -> list:
             adapter._edge_texts_sql,
             adapter._edge_texts_probe_sql,
             adapter._edge_texts_all_sql,
+            adapter._count_relations_sql,
+            adapter._edges_between_sql,
         )
     ]
 

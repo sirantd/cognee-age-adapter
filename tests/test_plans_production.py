@@ -239,6 +239,13 @@ async def _source_ref_reads(adapter, inputs) -> None:
     await adapter.find_edge_source_refs_by_pipeline_run(inputs["run_id"])
 
 
+async def _bounded_reads(adapter, inputs) -> None:
+    # cognee counts up to HUB_RELATIONS + 1 (1,000 + 1) edges for each entity.
+    ids = inputs["entities"][:20]
+    await adapter.count_relations(ids, 1_001)
+    await adapter.get_edges_between(ids[:5], ids)
+
+
 async def _node_set_scope(adapter, inputs) -> None:
     from cognee.modules.engine.models.node_set import NodeSet
 
@@ -305,6 +312,8 @@ PROBES: Dict[str, tuple] = {
         _source_ref_reads,
     ),
     "graph_metadata": ({"get_graph_metadata"}, lambda adapter, inputs: adapter.get_graph_metadata()),
+    # HYBRID_COMPLETION (cognee 1.6.12): the hub check and the edges among the hits.
+    "bounded_reads": ({"count_relations", "get_edges_between"}, _bounded_reads),
     # The per-document delete and the prune.
     "document_smallest": (_DOCUMENT_METHODS, _document("smallest")),
     "document_typical": (_DOCUMENT_METHODS, _document("typical")),
@@ -348,15 +357,20 @@ def test_every_public_read_is_probed_or_excluded_by_name():
 
 
 async def _record(adapter, call) -> List[tuple]:
-    """The Cypher statements and the edge-id lookups (D5) that ``call`` sends."""
+    """The Cypher statements and the SQL reads (the edge-id lookup, D5, and the
+    bounded reads of cognee 1.6.12) that ``call`` sends."""
     sent = conftest.record_sql(adapter)
     try:
         await call
     finally:
         del adapter._execute
     return [
-        (text, args) for text, args in sent if _is_cypher(text) or text == adapter._edge_id_sql
+        (text, args) for text, args in sent if _is_cypher(text) or text in _sql_reads(adapter)
     ]
+
+
+def _sql_reads(adapter) -> tuple:
+    return (adapter._edge_id_sql, adapter._count_relations_sql, adapter._edges_between_sql)
 
 
 def _is_cypher(statement: str) -> bool:
@@ -368,9 +382,18 @@ def _cypher_text(statement: str) -> str:
     return statement.split("$cypher$")[1] if _is_cypher(statement) else statement
 
 
-def _parameters(statement: str, args) -> dict:
-    """The parameter map of a Cypher statement; none for any other statement."""
-    return json.loads(args[0]) if _is_cypher(statement) else {}
+def _parameters(adapter, statement: str, args) -> dict:
+    """The parameter map of a Cypher statement; the ids of a bounded read; none else.
+
+    A bounded read gets the budget of an id list: its ids and all their edges.
+    """
+    if _is_cypher(statement):
+        return json.loads(args[0])
+    if statement == adapter._count_relations_sql:
+        return {"ids": list(args[0])}
+    if statement == adapter._edges_between_sql:
+        return {"ids": list(dict.fromkeys([*args[0], *args[1]]))}
+    return {}
 
 
 def _explain(conn: psycopg.Connection, statement: str, args, generic: bool) -> dict:
@@ -386,7 +409,7 @@ def _explain(conn: psycopg.Connection, statement: str, args, generic: bool) -> d
         prepared = (head + ", $1) AS (" + tail).replace("%%", "%")
         types = "(ag_catalog.agtype)"
     else:
-        # The edge-id lookup: each ``%s`` is cast, so PREPARE infers the types.
+        # The SQL reads: each ``%s`` is cast, so PREPARE infers the types.
         pieces = statement.split("%s")
         prepared = pieces[0] + "".join(f"${n}{piece}" for n, piece in enumerate(pieces[1:], 1))
         types = ""
@@ -497,7 +520,7 @@ async def test_each_read_follows_its_input_at_production_size(copy_adapter, prob
     with conftest.connect() as conn:
         for statement, args in statements:
             cypher = _cypher_text(statement)
-            params = _parameters(statement, args)
+            params = _parameters(copy_adapter, statement, args)
             for generic in (False, True):
                 plan = _explain(conn, statement, args, generic)
                 kind = "generic" if generic else "custom"
