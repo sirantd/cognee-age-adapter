@@ -253,6 +253,65 @@ def _edge_texts_all_sql(graph: str) -> str:
         """
 
 
+def _node_gids_cte(graph: str, name: str) -> str:
+    """A CTE ``name(node_id, gid)``: the graphid of each id in a text-array parameter.
+
+    One lookup of the unique ``id`` index for each id. An id with no node has no row.
+    """
+    return f"""{name}(node_id, gid) AS (
+            SELECT w.node_id, n.id
+            FROM unnest(%s::text[]) AS w(node_id)
+            JOIN "{graph}"."{N}" n
+              ON {_property("id", "n")} = to_json(w.node_id)::text::{AGTYPE}
+        )"""
+
+
+def _count_relations_sql(graph: str) -> str:
+    """SQL: the edges of each id, counted up to a limit in each direction.
+
+    Each direction is one read of AGE's ``start_id`` or ``end_id`` index that stops
+    at ``at_most`` rows, so a hub costs no more than a node with ``at_most`` edges.
+    A self-loop counts in both directions, as ``get_edges`` returns it twice. Each
+    row is ``(node_id, count)``; an id with no node has no row. The parameters
+    are positional, as in ``_edge_id_sql``: the ids, then the limit twice.
+    """
+    return f"""
+        WITH {_node_gids_cte(graph, "node")}
+        SELECT node.node_id,
+               (SELECT count(*) FROM (
+                    SELECT 1 FROM "{graph}"."{E}" r WHERE r.start_id = node.gid
+                    LIMIT %s::bigint) AS outgoing)
+             + (SELECT count(*) FROM (
+                    SELECT 1 FROM "{graph}"."{E}" r WHERE r.end_id = node.gid
+                    LIMIT %s::bigint) AS incoming)
+        FROM node
+        """
+
+
+def _edges_between_sql(graph: str) -> str:
+    """SQL: the graphid of each edge between a node of the first id list and a node
+    of the second, in either direction, each edge once.
+
+    Each pair of ends is one read of the ``(start_id, end_id, …)`` identity index,
+    so the read follows the number of pairs and not the other edges of a hub. The
+    parameters are positional: the two id lists.
+    """
+    return f"""
+        WITH {_node_gids_cte(graph, "first_node")},
+             {_node_gids_cte(graph, "second_node")}
+        SELECT DISTINCT edge.id::text
+        FROM first_node
+        CROSS JOIN second_node
+        CROSS JOIN LATERAL (
+            SELECT r.id FROM "{graph}"."{E}" r
+            WHERE r.start_id = first_node.gid AND r.end_id = second_node.gid
+            UNION ALL
+            SELECT r.id FROM "{graph}"."{E}" r
+            WHERE r.start_id = second_node.gid AND r.end_id = first_node.gid
+        ) AS edge
+        """
+
+
 def _edge_id_sql(graph: str) -> str:
     """SQL that finds the graphid of each edge identity, or NULL if it is absent.
 
@@ -585,6 +644,8 @@ class AGEAdapter(GraphDBInterface):
         self._edge_texts_sql = _edge_texts_sql(self._graph_name)
         self._edge_texts_probe_sql = _edge_texts_probe_sql(self._graph_name)
         self._edge_texts_all_sql = _edge_texts_all_sql(self._graph_name)
+        self._count_relations_sql = _count_relations_sql(self._graph_name)
+        self._edges_between_sql = _edges_between_sql(self._graph_name)
 
         if graph_database_key:
             logger.warning(
@@ -1335,6 +1396,51 @@ class AGEAdapter(GraphDBInterface):
             (row["node_id"], row["other_id"], {"relationship_name": row["relationship_name"]})
             for row in rows
         ]
+
+    async def count_relations(self, node_ids: list[str], at_most: int) -> dict[str, int]:
+        """How many edges touch each node, counted up to ``at_most`` (cognee 1.6.12).
+
+        The hybrid retrievers ask this to find hub entities. The interface default
+        reads every edge of each node (``get_edges``). Here each direction is one
+        read of AGE's ``start_id`` or ``end_id`` index that stops at ``at_most``
+        rows (``_count_relations_sql``). A node that is not in the graph reports 0.
+        """
+        if at_most < 0:
+            raise ValueError("at_most must be >= 0")
+        ids = _dedupe(str(node_id) for node_id in node_ids)
+        if not ids:
+            return {}
+        rows = await self._sql(self._count_relations_sql, (ids, at_most, at_most))
+        counts = {node_id: min(int(count), at_most) for node_id, count in rows}
+        return {node_id: counts.get(node_id, 0) for node_id in ids}
+
+    async def get_edges_between(
+        self, node_ids: list[str], other_ids: list[str]
+    ) -> Tuple[List[Node], List[EdgeData]]:
+        """The edges with one end in each set, either way round, and their end nodes
+        (cognee 1.6.12), in ``get_neighborhood`` shape.
+
+        The interface default reads the whole one-hop neighbourhood of ``node_ids``,
+        so a hub reads all its edges. Here SQL finds the edges through the identity
+        index, one read for each pair of ends (``_edges_between_sql``), and Cypher
+        reads only those edges by graphid.
+        """
+        first = _dedupe(str(node_id) for node_id in node_ids)
+        second = _dedupe(str(node_id) for node_id in other_ids)
+        if not first or not second:
+            return [], []
+        gids = await self._sql(self._edges_between_sql, (first, second))
+        if not gids:
+            return [], []
+        edge_rows = await self.query(
+            f"""{_EDGES_BY_ID}
+            RETURN a.id AS source, b.id AS target, r.{REL} AS type, properties(r) AS properties
+            """,
+            {"edges": [{"id": int(gid)} for (gid,) in gids]},
+        )
+        ends = _dedupe(end for row in edge_rows for end in (row["source"], row["target"]))
+        nodes = _node_tuples(await self._nodes_by_id(ends))
+        return nodes, [_edge_tuple(row) for row in edge_rows]
 
     # ------------------------------------------------------------------
     # Graph provenance

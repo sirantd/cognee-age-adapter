@@ -23,13 +23,12 @@ dependencies = [
 # cognee image that already provides it. Pinned exactly for tests because the
 # contract suite is the only drift detector for the graph interface.
 #
-# 📌 1.6.11 is the version of the next homelab cognee image (2026-11-27).
-# 1.6.11 adds to GraphDBInterface: find_{node,edge}_source_refs_by_data and
-# find_edge_texts_in_use (defaults that read the dataset or the whole graph),
-# the keyword `replace` on add_nodes, and two code-graph lookups. The
-# provenance contract suite gains cases, and a graph lookups suite is new.
+# 📌 1.6.12 is the version of the next homelab cognee image (2026-12-04).
+# 1.6.12 adds to GraphDBInterface: count_relations and get_edges_between
+# (defaults that read every edge of a node), which the hybrid retrievers call.
+# The provenance contract suite has no diff; a bounded-reads suite is new.
 test = [
-  "cognee==1.6.11",
+  "cognee==1.6.12",
   "pytest>=8",
   "pytest-asyncio>=0.24",
 ]
