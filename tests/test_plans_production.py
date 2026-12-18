@@ -339,6 +339,7 @@ WRITES = frozenset(
         "delete_edge_triples", "delete_graph", "remove_belongs_to_set_tags",
         "attach_node_source_refs", "attach_edge_source_refs", "remove_node_source_refs",
         "remove_edge_source_refs", "set_graph_metadata", "set_node_truth_state",
+        "update_chunk_index",
     }
 )
 

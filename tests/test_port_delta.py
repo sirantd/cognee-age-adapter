@@ -12,7 +12,7 @@ from uuid import uuid4
 
 import pytest
 
-from cognee.infrastructure.databases.provenance import EdgeIdentity
+from cognee.infrastructure.databases.provenance import EdgeIdentity, make_source_ref_key
 from cognee.infrastructure.engine import DataPoint
 
 from cognee_age_adapter.constants import EDGE_LABEL, NODE_LABEL
@@ -580,3 +580,61 @@ async def test_delete_node_and_delete_nodes_detach(adapter, triangle):
 
     await adapter.delete_nodes([triangle["b"], triangle["c"], "ghost"])
     assert await adapter.get_nodes([triangle["b"], triangle["c"]]) == []
+
+
+# ----------------------------------------------------------------------
+# update_chunk_index is a narrow move
+# ----------------------------------------------------------------------
+
+
+class _Chunk(DataPoint):
+    text: str
+    chunk_index: int
+    cut_type: str
+    metadata: dict = {"index_fields": ["text"]}
+
+
+async def _stored(adapter, node_id: str) -> dict:
+    rows = await adapter.query(
+        f"MATCH (n:{NODE_LABEL}) WHERE n.id = $id RETURN properties(n) AS properties",
+        {"id": node_id},
+    )
+    return rows[0]["properties"]
+
+
+async def test_update_chunk_index_changes_only_the_index(adapter):
+    """cognee's ``test_update_chunk_index_is_narrow`` on AGE, with the provenance.
+
+    Every stored property but ``chunk_index`` and ``updated_at`` stays as it
+    was, the source-ref keys included. The other chunk does not change at all.
+    """
+    key = make_source_ref_key(uuid4(), uuid4())
+    moved, kept = (
+        _Chunk(id=uuid4(), text=f"t{i}", chunk_index=i, cut_type="paragraph_end") for i in (0, 1)
+    )
+    await adapter.add_nodes([moved, kept], source_ref_key=key, pipeline_run_id=str(uuid4()))
+    before_moved = await _stored(adapter, str(moved.id))
+    before_kept = await _stored(adapter, str(kept.id))
+
+    await adapter.update_chunk_index({str(moved.id): 40})
+
+    after_moved = await _stored(adapter, str(moved.id))
+    assert after_moved["chunk_index"] == 40
+    assert key in after_moved["source_ref_keys"]
+
+    def without_index(properties: dict) -> dict:
+        return {k: v for k, v in properties.items() if k not in ("chunk_index", "updated_at")}
+
+    assert without_index(after_moved) == without_index(before_moved)
+    assert await _stored(adapter, str(kept.id)) == before_kept
+
+
+async def test_update_chunk_index_skips_a_missing_id_and_creates_nothing(adapter):
+    chunk = _Chunk(id=uuid4(), text="t", chunk_index=0, cut_type="paragraph_end")
+    await adapter.add_nodes([chunk])
+
+    await adapter.update_chunk_index({"ghost": 3, str(chunk.id): 2})
+    await adapter.update_chunk_index({})
+
+    assert await adapter.has_node("ghost") is False
+    assert (await _stored(adapter, str(chunk.id)))["chunk_index"] == 2

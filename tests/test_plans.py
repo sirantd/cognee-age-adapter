@@ -159,6 +159,7 @@ def _workload(seed):
         "set_node_truth_state": lambda x: x.set_node_truth_state(
             {a: {"truth_alignment": ["s"], "truth_epoch": 1}, b: {"truth_alignment": []}}
         ),
+        "update_chunk_index": lambda x: x.update_chunk_index({chunk_1: 7, chunk_2: 8}),
         "get_id_filtered_graph_data": lambda x: x.get_id_filtered_graph_data([a]),
         "get_neighborhood": _both(
             lambda x: x.get_neighborhood([a], depth=2),
