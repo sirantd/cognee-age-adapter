@@ -34,6 +34,7 @@ RUNTIME_REACHED = frozenset(
     get_edge_delete_data get_graph_metadata get_node_delete_data
     get_node_truth_state get_triplets_batch remove_edge_source_refs
     remove_node_source_refs set_graph_metadata set_node_truth_state
+    update_chunk_index
     """.split()
 )
 

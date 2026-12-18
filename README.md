@@ -172,9 +172,9 @@ node id or edge identity, in sorted order, in its first statement
 commit, and its Cypher statements then read the committed row. An edge locks
 its identity, not its end nodes: every edge of a set ends at the one NodeSet
 node. The locked writes are `add_nodes`, `add_edges`, the attach and remove of
-source refs, and `set_node_truth_state`. An attach or remove reads, changes and
-writes the provenance in one locked transaction, so a writer in another process
-cannot commit between the read and the write.
+source refs, `set_node_truth_state` and `update_chunk_index`. An attach or
+remove reads, changes and writes the provenance in one locked transaction, so a
+writer in another process cannot commit between the read and the write.
 
 🚨 The advisory locks of all sessions share the lock table of the server, for
 every database of the app. In a local container of the production image, 14,000

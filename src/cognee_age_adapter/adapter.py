@@ -1215,6 +1215,42 @@ class AGEAdapter(GraphDBInterface):
         """
         await self._transaction([(strip, params), (prune, params)], retry=True)
 
+    async def update_chunk_index(self, chunk_indexes: Dict[str, int]) -> None:
+        """Set ONLY ``chunk_index`` (and ``updated_at``) on the given chunk nodes.
+
+        cognee's chunk-level ``update()`` moves a retained chunk when text
+        before it changes. A rewrite of the node from a rebuilt model would
+        drop each property that the model does not carry, so this is one
+        ``SET`` of the one property, through the unique ``id`` index. Every
+        other property, the provenance included, stays as stored. An id that
+        is not in the graph is skipped, as ``get_nodes`` skips it.
+
+        The batch is written in transactions of LOCK_BATCH nodes, each with the
+        node locks first, as ``add_nodes`` writes (README § Concurrent writers).
+
+        📌 This method alone does not enable chunk-level updates: cognee also
+        reads ``supports_incremental_chunk_updates``, which stays False here.
+        """
+        if not chunk_indexes:
+            return
+        rows = [
+            {"node_id": str(node_id), "chunk_index": int(chunk_index)}
+            for node_id, chunk_index in sorted(
+                chunk_indexes.items(), key=lambda item: str(item[0])
+            )
+        ]
+        move = f"""
+            UNWIND $rows AS row
+            MATCH (n:{N}) WHERE n.id = row.node_id
+            SET n.chunk_index = row.chunk_index, n.updated_at = timestamp()
+        """
+        for part in _in_lock_batches(rows):
+            await self._transaction(
+                [(move, {"rows": list(part)})],
+                retry=True,
+                lock_keys=self._node_lock_keys(row["node_id"] for row in part),
+            )
+
     async def get_node(self, node_id: str) -> Optional[NodeData]:
         """Retrieve one node's properties, or None."""
         rows = await self.query(
