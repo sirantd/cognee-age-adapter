@@ -269,6 +269,11 @@ AGE_CONTAINER=age-prod AGE_PORT=55433 DOCKER_PLATFORM=linux/amd64 ci/start-postg
 AGE_PORT=55433 AGE_REQUIRED=1 .venv/bin/pytest
 ```
 
+cognee's incremental-update suite also needs pgvector, so it runs only on the
+production layout. Set the environment of the `cognee incremental-update
+suite` step in `.github/workflows/ci.yml`, with port `55433` for each
+`*_PORT` variable, then run its `pytest` command.
+
 ### On a production-size copy
 
 Load a copy of the production graph into the production layout above (the
@@ -290,6 +295,10 @@ copy. 🚨 Never point the `adapter` fixture or the workload of
   as uid 999 with its `PGDATA` and command. AGE is mounted read-only, and the
   tests connect as a non-superuser graph role. `AGE_REQUIRED=1` turns an absent
   server into a failure, not 22 skips.
+* The same job runs cognee's own incremental-update suite
+  (`cognee.tests.e2e.incremental_update`) on AGE and pgvector. It is the gate
+  of `supports_incremental_chunk_updates = True`: with the flag off, the tests
+  of the chunk-level path fail.
 * The `age-source` workflow proves that the pinned PGDG package is the ASF
   1.8.0 release (`ci/verify-age-source.sh`). It runs when a pin changes.
 
