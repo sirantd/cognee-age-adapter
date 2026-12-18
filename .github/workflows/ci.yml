@@ -60,6 +60,38 @@ jobs:
         run: pytest tests/test_contract.py -v
       - name: adapter integration tests
         run: pytest -m integration -v --ignore=tests/test_contract.py
+      - name: cognee incremental-update suite
+        # cognee's own e2e suite, unmodified, with its mocked LLM, on AGE and
+        # pgvector, access control off as in production. It gates the
+        # supports_incremental_chunk_updates flag: each test of the chunk-level
+        # path asserts status "incremental", so a fallback fails the step.
+        # 📌 One event loop for the session: the tests share cached engines,
+        # and a new loop for each test breaks the pgvector connections.
+        env:
+          GRAPH_DATABASE_PROVIDER: age
+          GRAPH_DATABASE_URL: 127.0.0.1
+          GRAPH_DATABASE_PORT: "5432"
+          GRAPH_DATABASE_USERNAME: cognee_graph
+          GRAPH_DATABASE_PASSWORD: cognee_graph
+          GRAPH_DATABASE_NAME: cognee_graph
+          INCR_TEST_GRAPH_PROVIDER: age
+          INCR_TEST_GRAPH_URL: 127.0.0.1
+          INCR_TEST_GRAPH_USER: cognee_graph
+          INCR_TEST_GRAPH_PASSWORD: cognee_graph
+          INCR_TEST_GRAPH_NAME: cognee_graph
+          INCR_TEST_VECTOR_PROVIDER: pgvector
+          INCR_TEST_DB_HOST: 127.0.0.1
+          INCR_TEST_DB_PORT: "5432"
+          INCR_TEST_DB_USERNAME: postgres
+          INCR_TEST_DB_PASSWORD: postgres
+          INCR_TEST_DB_NAME: home
+          INCR_TEST_ACL: "false"
+          LLM_API_KEY: unused
+        run: >-
+          pytest -v -p cognee_age_adapter.register
+          --pyargs cognee.tests.e2e.incremental_update
+          -o asyncio_default_test_loop_scope=session
+          -o asyncio_default_fixture_loop_scope=session
       - name: server log
         if: failure()
         run: docker logs age

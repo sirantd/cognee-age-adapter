@@ -592,6 +592,11 @@ def _anchored_edges_query(filters: str = "", returns: Optional[str] = None) -> s
 class AGEAdapter(GraphDBInterface):
     """cognee graph adapter backed by an Apache AGE graph."""
 
+    # Chunk-level update(): cognee reads this flag, then uses get_connections,
+    # the provenance and update_chunk_index. CI runs cognee's own
+    # incremental-update suite on AGE to prove that contract (ci.yml).
+    supports_incremental_chunk_updates = True
+
     def __init__(
         self,
         graph_database_url: Optional[str] = None,
@@ -1228,8 +1233,8 @@ class AGEAdapter(GraphDBInterface):
         The batch is written in transactions of LOCK_BATCH nodes, each with the
         node locks first, as ``add_nodes`` writes (README § Concurrent writers).
 
-        📌 This method alone does not enable chunk-level updates: cognee also
-        reads ``supports_incremental_chunk_updates``, which stays False here.
+        📌 cognee calls this method only when ``supports_incremental_chunk_updates``
+        is True, as it is on this class.
         """
         if not chunk_indexes:
             return

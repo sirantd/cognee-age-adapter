@@ -28,6 +28,12 @@ dependencies = [
 # in the bounded-reads suite.
 test = [
   "cognee==1.6.16",
+  # cognee's postgres-binary extra, for its incremental-update suite on
+  # pgvector. Separate lines: the homelab image guard and test_contract_pin.py
+  # read the one `cognee==<version>` line, so the pin keeps its plain form.
+  "asyncpg>=0.30.0,<1.0.0",
+  "pgvector>=0.3.5,<0.4",
+  "psycopg2-binary>=2.9.10,<3.0.0",
   "pytest>=8",
   "pytest-asyncio>=0.24",
 ]
