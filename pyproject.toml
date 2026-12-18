@@ -23,11 +23,11 @@ dependencies = [
 # cognee image that already provides it. Pinned exactly for tests because the
 # contract suite is the only drift detector for the graph interface.
 #
-# 📌 1.6.15 is the version of the next homelab cognee image (2026-12-17).
-# 1.6.14 and 1.6.15 have no diff in GraphDBInterface, in the provenance
-# contract suite or in the bounded-reads suite.
+# 📌 1.6.16 is the version of the next homelab cognee image (2026-12-18).
+# 1.6.16 has no diff in GraphDBInterface, in the provenance contract suite or
+# in the bounded-reads suite.
 test = [
-  "cognee==1.6.15",
+  "cognee==1.6.16",
   "pytest>=8",
   "pytest-asyncio>=0.24",
 ]
