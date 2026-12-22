@@ -23,11 +23,11 @@ dependencies = [
 # cognee image that already provides it. Pinned exactly for tests because the
 # contract suite is the only drift detector for the graph interface.
 #
-# 📌 1.6.16 is the version of the next homelab cognee image (2026-12-18).
-# 1.6.16 has no diff in GraphDBInterface, in the provenance contract suite or
+# 📌 1.6.17 is the version of the next homelab cognee image (2026-12-22).
+# 1.6.17 has no diff in GraphDBInterface, in the provenance contract suite or
 # in the bounded-reads suite.
 test = [
-  "cognee==1.6.16",
+  "cognee==1.6.17",
   # cognee's postgres-binary extra, for its incremental-update suite on
   # pgvector. Separate lines: the homelab image guard and test_contract_pin.py
   # read the one `cognee==<version>` line, so the pin keeps its plain form.
