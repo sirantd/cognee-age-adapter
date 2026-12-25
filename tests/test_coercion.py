@@ -4,15 +4,14 @@ The rules are the FalkorDB adapter's rules, kept on purpose (homelab#332, story
 28); ``coercion.py`` has the table, and the AGE behaviour behind each rule is
 asserted in ``test_coercion_live.py``.
 
-The adapter here runs over a fake pool that records each statement instead of
-sending it. The recorded parameter map is the exact JSON that psycopg would
-bind as ``$1``.
+The adapter here runs over ``OfflineRunner``, which records each statement
+instead of sending it. The recorded parameter map is the exact JSON that
+psycopg would bind as ``$1``.
 """
 
 from __future__ import annotations
 
 import json
-from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -24,60 +23,23 @@ from cognee_age_adapter import AGEAdapter
 from cognee_age_adapter.adapter import _quote
 from cognee_age_adapter.coercion import NUL, coerce_properties, scrub_nul
 
+from statement_runners import OfflineRunner, cypher_parameters
+
 
 class _Ent(DataPoint):
     name: str
     metadata: dict = {"index_fields": ["name"]}
 
 
-class _RecordingCursor:
-    description = None
-
-    def __init__(self, sent):
-        self.sent = sent
-
-    async def execute(self, sql, args=None):
-        if "pg_advisory_xact_lock" in sql:
-            return  # the write lock (D4) carries keys, not a Cypher parameter map
-        self.sent.append((sql, json.loads(args[0]) if args else None))
-
-    async def fetchall(self):
-        return []
-
-
-class _RecordingConnection:
-    def __init__(self, sent):
-        self.sent = sent
-
-    @asynccontextmanager
-    async def transaction(self):
-        yield
-
-    @asynccontextmanager
-    async def cursor(self):
-        yield _RecordingCursor(self.sent)
-
-
-class _RecordingPool:
-    def __init__(self):
-        self.sent: list[tuple[str, dict]] = []
-
-    @asynccontextmanager
-    async def connection(self):
-        yield _RecordingConnection(self.sent)
-
-
 @pytest.fixture
 def adapter():
-    """An adapter over a recording pool: real methods, no I/O."""
-    instance = AGEAdapter(host="unused")
-    instance._pool = _RecordingPool()
-    instance._pool_open = True
-    return instance
+    """An adapter over an offline runner: real methods, no I/O."""
+    return AGEAdapter(host="unused", make_statement_runner=OfflineRunner)
 
 
-def _params(adapter, index=-1) -> dict:
-    return adapter._pool.sent[index][1]
+def _params(adapter) -> dict:
+    """The parameter map of the last statement that the adapter sent."""
+    return cypher_parameters(adapter.statement_runner.sent[-1])
 
 
 # ----------------------------------------------------------------------

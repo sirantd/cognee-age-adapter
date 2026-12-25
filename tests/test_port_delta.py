@@ -17,6 +17,8 @@ from cognee.infrastructure.engine import DataPoint
 
 from cognee_age_adapter.constants import EDGE_LABEL, NODE_LABEL
 
+import conftest
+
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
 
@@ -35,11 +37,12 @@ class NodeSet(DataPoint):
     metadata: dict = {"index_fields": ["name"]}
 
 
-async def _label_tables(adapter) -> set[str]:
-    rows = await adapter._sql(
-        "SELECT tablename FROM pg_tables WHERE schemaname = %s", (adapter._graph_name,)
-    )
-    return {row[0] for row in rows}
+def _label_tables(adapter) -> set[str]:
+    with conftest.connect() as conn:
+        rows = conn.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = %s", (adapter._graph_name,)
+        )
+        return {name for (name,) in rows}
 
 
 # ----------------------------------------------------------------------
@@ -83,13 +86,13 @@ async def test_many_relationship_names_make_no_new_tables(adapter):
     each is a value, and the graph keeps its five tables."""
     nodes = [_Ent(id=uuid4(), name=str(index)) for index in range(2)]
     await adapter.add_nodes(nodes)
-    before = await _label_tables(adapter)
+    before = _label_tables(adapter)
 
     await adapter.add_edges(
         [(str(nodes[0].id), str(nodes[1].id), f"relation {index}", {}) for index in range(50)]
     )
 
-    assert await _label_tables(adapter) == before
+    assert _label_tables(adapter) == before
     assert {NODE_LABEL, EDGE_LABEL} <= before
 
 
@@ -352,10 +355,7 @@ async def test_delete_graph_empties_the_graph_but_keeps_the_indexes(adapter):
     await adapter.delete_graph()
 
     assert await adapter.is_empty() is True
-    indexes = await adapter._sql(
-        "SELECT indexname FROM pg_indexes WHERE schemaname = %s", (adapter._graph_name,)
-    )
-    assert "node_id_btree" in {row[0] for row in indexes}
+    assert "node_id_btree" in conftest.index_names(adapter._graph_name)
 
 
 async def test_filtered_graph_data_parameterizes_its_values(adapter):

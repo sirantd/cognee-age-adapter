@@ -204,8 +204,9 @@ maps and drops the nulls, for the same form as on FalkorDB.
 ## The plan gate
 
 `tests/test_plans.py` calls every public method on a seeded graph, records each
-statement at the one place the adapter sends SQL, and asks PostgreSQL for the
-plan of exactly that statement with its parameters. With sequential scans, hash
+statement, and asks PostgreSQL for the plan of exactly that statement with its
+parameters. The adapter sends every statement through its statement runner
+(`statements.py`), and the gate records there. With sequential scans, hash
 joins and merge joins disabled, the plan must have no disabled node, and every
 scan of a label table must carry an `Index Cond` or a `Recheck Cond`. A census
 fails when a public method is missing from the workload. Six methods read the
