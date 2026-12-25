@@ -166,7 +166,7 @@ native `UPDATE` does. The `SET` waits for the other commit and then fails with
 production, 9 of 80 batches failed after five attempts, and their nodes and
 edges were lost (homelab#332, D4).
 
-So every node and edge write takes a transaction-level advisory lock for each
+So each locked write takes a transaction-level advisory lock for each
 node id or edge identity, in sorted order, in its first statement
 (`pg_advisory_xact_lock`). A second writer of the same node waits for the first
 commit, and its Cypher statements then read the committed row. An edge locks

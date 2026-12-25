@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 from contextlib import asynccontextmanager, contextmanager
-from typing import AsyncIterator, Awaitable, Callable, Dict, Iterator, List
+from typing import AsyncIterator, Awaitable, Callable, Dict, Iterator, List, Optional
 
 from cognee_age_adapter.statements import PostgresRunner, Purpose, Rows, Run, Statement
 
@@ -83,14 +83,19 @@ class OfflineRunner:
         self.transactions: List[List[Statement]] = []
         # The rows that a statement of each purpose returns; no entry is no row.
         self.rows: Dict[Purpose, Rows] = {}
-        # The errors of the next statements of each purpose. Each error fails one
-        # statement, and the statements after the last error succeed.
-        self.errors: Dict[Purpose, List[Exception]] = {}
+        # The errors of the next statements of each purpose. Each entry is for one
+        # statement: an error fails it, and None lets it succeed. The statements
+        # after the last entry succeed.
+        self.errors: Dict[Purpose, List[Optional[Exception]]] = {}
+        # The errors of the next commits. Each error fails one commit.
+        self.commit_errors: List[Exception] = []
 
     async def run(self, statement: Statement) -> Rows:
         self.sent.append(statement)
-        if self.errors.get(statement.purpose):
-            raise self.errors[statement.purpose].pop(0)
+        errors = self.errors.get(statement.purpose)
+        error = errors.pop(0) if errors else None
+        if error is not None:
+            raise error
         return self.rows.get(statement.purpose, [])
 
     @asynccontextmanager
@@ -103,6 +108,9 @@ class OfflineRunner:
             return await self.run(statement)
 
         yield run
+        # The block did not raise, so this is the commit.
+        if self.commit_errors:
+            raise self.commit_errors.pop(0)
 
     async def close(self) -> None:
         pass

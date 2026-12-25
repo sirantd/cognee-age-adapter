@@ -228,8 +228,8 @@ async def _send(cursor: psycopg.AsyncCursor, statement: Statement) -> Rows:
 # The rules for concurrent writers
 # ----------------------------------------------------------------------
 
-Item = TypeVar("Item")
-Result = TypeVar("Result")
+_Item = TypeVar("_Item")
+_Result = TypeVar("_Result")
 
 # What one item locks, as strings: the graph, the kind and the identity.
 LockName = Tuple[str, ...]
@@ -259,10 +259,10 @@ _LOCK_SQL = "SELECT pg_catalog.pg_advisory_xact_lock(key) FROM unnest(%s::bigint
 
 async def locked_write(
     runner: StatementRunner,
-    items: Sequence[Item],
-    lock_name: Callable[[Item], LockName],
-    work: Callable[[Run, List[Item]], Awaitable[Result]],
-) -> List[Result]:
+    items: Sequence[_Item],
+    lock_name: Callable[[_Item], LockName],
+    work: Callable[[Run, List[_Item]], Awaitable[_Result]],
+) -> List[_Result]:
     """Write ``items`` under their advisory locks; the result of each transaction.
 
     The items go in parts of at most LOCK_BATCH, in their order. Each part is
@@ -278,10 +278,10 @@ async def locked_write(
     fails, the parts before it stay written.
     """
 
-    async def write(part: List[Item]) -> Result:
+    async def write(part: List[_Item]) -> _Result:
         keys = sorted({_lock_key(lock_name(item)) for item in part})
 
-        async def locked_work(run: Run) -> Result:
+        async def locked_work(run: Run) -> _Result:
             await run(Statement(Purpose.LOCK, _LOCK_SQL, (keys,)))
             return await work(run, part)
 
@@ -294,8 +294,8 @@ async def locked_write(
 
 
 async def retried_write(
-    runner: StatementRunner, work: Callable[[Run], Awaitable[Result]]
-) -> Result:
+    runner: StatementRunner, work: Callable[[Run], Awaitable[_Result]]
+) -> _Result:
     """Call ``work(run)`` in one transaction; its result.
 
     A transaction that lost a race to a concurrent writer runs again from its

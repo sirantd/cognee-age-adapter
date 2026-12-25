@@ -10,11 +10,12 @@ still run again. ``test_concurrency.py`` has the effect on PostgreSQL.
 from __future__ import annotations
 
 import asyncio
+from uuid import UUID
 
 import pytest
 from psycopg import errors
 
-from cognee.infrastructure.databases.provenance import EdgeIdentity
+from cognee.infrastructure.databases.provenance import EdgeIdentity, make_source_ref_key
 
 from cognee_age_adapter import AGEAdapter
 from cognee_age_adapter.constants import LOCK_BATCH, WRITE_ATTEMPTS
@@ -23,6 +24,9 @@ from cognee_age_adapter.statements import Purpose, Statement, locked_write, retr
 from statement_runners import OfflineRunner
 
 WRITE = Statement(Purpose.CYPHER, "a write")
+
+# Two owner keys of one dataset.
+KEY, OTHER_KEY = (make_source_ref_key(UUID(int=1), UUID(int=data)) for data in (2, 3))
 
 
 @pytest.fixture
@@ -195,6 +199,28 @@ async def test_the_error_of_the_last_attempt_reaches_the_caller(runner, waits, w
         assert 0.02 * attempt <= wait <= 0.02 * (attempt + 1)
 
 
+@pytest.mark.parametrize("write", WRITES)
+async def test_a_commit_that_lost_a_race_runs_the_work_again(runner, write):
+    runner.commit_errors = [errors.SerializationFailure("x")]
+    await WRITES[write](runner)
+
+    first, second = runner.transactions
+    assert first == second, "the second transaction has every statement, the lock included"
+    assert first[-1] == WRITE
+
+
+@pytest.mark.parametrize("write", WRITES)
+async def test_any_other_commit_error_reaches_the_caller_at_once(runner, waits, write):
+    error = errors.CheckViolation("x")
+    runner.commit_errors = [error]
+    with pytest.raises(errors.CheckViolation) as raised:
+        await WRITES[write](runner)
+
+    assert raised.value is error
+    assert len(runner.transactions) == 1
+    assert waits == []
+
+
 async def test_a_lock_that_fails_runs_again(runner):
     runner.errors = {Purpose.LOCK: [errors.DeadlockDetected("x")]}
     assert await locked_write(runner, ["a"], name_of, write_items) == [["a"]]
@@ -241,18 +267,33 @@ NODE_WRITES = {
     "set_node_truth_state": lambda x, ids: x.set_node_truth_state(
         {node_id: {"truth_alignment": [1.0]} for node_id in ids}
     ),
-    "attach_node_source_refs": lambda x, ids: x.attach_node_source_refs(ids, ["key"]),
-    "remove_node_source_refs": lambda x, ids: x.remove_node_source_refs(ids, ["key"]),
+    "attach_node_source_refs": lambda x, ids: x.attach_node_source_refs(ids, [KEY]),
+    "remove_node_source_refs": lambda x, ids: x.remove_node_source_refs(ids, [KEY]),
 }
 
 # Each one locks the edge from each id to one hub.
 EDGE_WRITES = {
     "add_edges": lambda x, ids: x.add_edges([(node_id, "hub", "in", {}) for node_id in ids]),
-    "attach_edge_source_refs": lambda x, ids: x.attach_edge_source_refs(_edges(ids), ["key"]),
-    "remove_edge_source_refs": lambda x, ids: x.remove_edge_source_refs(_edges(ids), ["key"]),
+    "attach_edge_source_refs": lambda x, ids: x.attach_edge_source_refs(_edges(ids), [KEY]),
+    "remove_edge_source_refs": lambda x, ids: x.remove_edge_source_refs(_edges(ids), [KEY]),
 }
 
 LOCKED_WRITES = {**NODE_WRITES, **EDGE_WRITES}
+
+# {method: the rows by purpose}. The graph has the node "a", or its edge to the
+# hub, with one owner key. So each provenance change reads it and then writes it.
+_STORED_KEYS = (f'["{OTHER_KEY}"]', "[]")
+_STORED_NODE = {Purpose.CYPHER: [('"a"', *_STORED_KEYS)]}
+_STORED_EDGE = {
+    Purpose.EDGE_IDS: [(1, "42")],
+    Purpose.CYPHER: [('"a"', '"hub"', '"in"', *_STORED_KEYS)],
+}
+PROVENANCE_CHANGES = {
+    "attach_node_source_refs": _STORED_NODE,
+    "remove_node_source_refs": _STORED_NODE,
+    "attach_edge_source_refs": _STORED_EDGE,
+    "remove_edge_source_refs": _STORED_EDGE,
+}
 
 UNLOCKED_WRITES = {
     "delete_node": lambda x: x.delete_node("a"),
@@ -282,6 +323,22 @@ async def test_a_locked_write_runs_again(adapter, method):
     assert first == second
 
 
+@pytest.mark.parametrize("method", PROVENANCE_CHANGES)
+async def test_a_provenance_write_that_lost_a_race_reads_again(adapter, method):
+    """The write comes from the values of the read. A write that runs again with
+    the old values removes the owner key that the winner of the race stored."""
+    runner = adapter.statement_runner
+    runner.rows = PROVENANCE_CHANGES[method]
+    runner.errors = {Purpose.CYPHER: [None, UPDATE_CONFLICT]}
+    await LOCKED_WRITES[method](adapter, ["a"])
+
+    assert len(locked_keys(runner)) == 2
+    for sent in runner.transactions:
+        read, write = [s.text for s in sent if s.purpose is Purpose.CYPHER]
+        assert "AS run_refs" in read and "SET " not in read
+        assert ".source_ref_keys = " in write
+
+
 @pytest.mark.parametrize(
     "writes, key",
     [(NODE_WRITES, 641086151282763633), (EDGE_WRITES, 3110210622759078329)],
@@ -298,7 +355,7 @@ async def test_an_edge_name_with_nul_locks_the_edge_that_is_stored(adapter):
     """NUL is not stored, so the names with and without it are one edge."""
     for name in ("cd", "c\x00d"):
         await adapter.add_edge("a", "b", name)
-        await adapter.attach_edge_source_refs([EdgeIdentity("a", "b", name)], ["key"])
+        await adapter.attach_edge_source_refs([EdgeIdentity("a", "b", name)], [KEY])
     assert locked_keys(adapter.statement_runner) == [[-5053698871886184378]] * 4
 
 

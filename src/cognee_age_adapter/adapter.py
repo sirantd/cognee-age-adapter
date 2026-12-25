@@ -21,8 +21,9 @@ store layout is new, and the reasons are measurements of AGE 1.8.0 on
   is two directed reads joined by ``UNION``.
 * Unique indexes on the node id and on the edge identity
   ``(start_id, end_id, relationship_name)`` stop duplicates.
-* Every node and edge write takes a transaction-level advisory lock for each
-  node id or edge identity first, in sorted order (homelab#332, D4). AGE fails
+* Each locked write (listed in the README, "Concurrent writers") takes a
+  transaction-level advisory lock for each node id or edge identity first, in
+  sorted order (homelab#332, D4). The other writes take no lock. AGE fails
   a SET on a row that a concurrent transaction updated, so two writers of one
   node must not overlap. A write that still loses a race runs again.
   ``locked_write`` in ``statements.py`` is the one place of these rules.
@@ -1775,7 +1776,7 @@ class AGEAdapter(GraphDBInterface):
         actual) and read every edge of the dataset: 138 s for a document of 22
         nodes. The dataset is checked after the anchor, by ``$dataset_id IN``
         (which no index serves) and exactly by ``_document_refs``. The anchors
-        go in slices of LOCK_BATCH, so one statement of a large document stays
+        go in slices of ANCHOR_BATCH, so one statement of a large document stays
         short.
         """
         if not data_id:
