@@ -186,6 +186,9 @@ The unique indexes stay. A write that still loses a race (a unique violation, a
 deadlock, a serialization failure, or `XX000` from a writer without the locks,
 such as `remove_belongs_to_set_tags`) runs again, up to five times.
 
+`locked_write` in `statements.py` is the one place of these rules, and each
+locked write calls it. `tests/test_locked_write.py` asserts them there.
+
 ## Coercion
 
 `coercion.py` keeps the rules of the FalkorDB adapter unchanged. Then the

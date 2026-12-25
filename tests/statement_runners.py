@@ -7,7 +7,7 @@ adapter:
   observers. An observer can record a statement, or hold it inside its
   transaction. ``conftest.new_adapter`` uses this runner.
 * ``OfflineRunner`` needs no server. It records each statement and gives the
-  rows that the test sets.
+  rows, or raises the errors, that the test sets.
 """
 
 from __future__ import annotations
@@ -77,18 +77,32 @@ class ObservedRunner:
 class OfflineRunner:
     """Records each statement and sends nothing."""
 
-    def __init__(self, conninfo: str, pool_name: str):
+    def __init__(self, conninfo: str = "", pool_name: str = ""):
         self.sent: List[Statement] = []
+        # The statements of each transaction, one that failed included.
+        self.transactions: List[List[Statement]] = []
         # The rows that a statement of each purpose returns; no entry is no row.
         self.rows: Dict[Purpose, Rows] = {}
+        # The errors of the next statements of each purpose. Each error fails one
+        # statement, and the statements after the last error succeed.
+        self.errors: Dict[Purpose, List[Exception]] = {}
 
     async def run(self, statement: Statement) -> Rows:
         self.sent.append(statement)
+        if self.errors.get(statement.purpose):
+            raise self.errors[statement.purpose].pop(0)
         return self.rows.get(statement.purpose, [])
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[Run]:
-        yield self.run
+        sent: List[Statement] = []
+        self.transactions.append(sent)
+
+        async def run(statement: Statement) -> Rows:
+            sent.append(statement)
+            return await self.run(statement)
+
+        yield run
 
     async def close(self) -> None:
         pass
