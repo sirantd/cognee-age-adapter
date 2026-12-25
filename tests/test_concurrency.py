@@ -25,7 +25,7 @@ import pytest
 from cognee.infrastructure.databases.provenance import EdgeIdentity, make_source_ref_key
 from cognee.infrastructure.engine import DataPoint
 
-import cognee_age_adapter.adapter as adapter_module
+import cognee_age_adapter.statements as statements_module
 from cognee_age_adapter.constants import EDGE_LABEL, LOCK_BATCH, NODE_LABEL
 from cognee_age_adapter.statements import Purpose
 
@@ -213,13 +213,13 @@ async def test_many_cognify_shaped_writers_neither_fail_nor_retry(adapter, monke
     shared nodes and edges. With the locks, no write waits for a retry, and
     every owner key stays."""
     retries: Counter = Counter()
-    original = adapter_module._wait_before_retry
+    original = statements_module._wait_before_retry
 
     async def counting(attempt, exc):
         retries[type(exc).__name__] += 1
         await original(attempt, exc)
 
-    monkeypatch.setattr(adapter_module, "_wait_before_retry", counting)
+    monkeypatch.setattr(statements_module, "_wait_before_retry", counting)
 
     dataset_id = uuid4()
     shared = sorted(str(uuid4()) for _ in range(RING))

@@ -166,7 +166,7 @@ native `UPDATE` does. The `SET` waits for the other commit and then fails with
 production, 9 of 80 batches failed after five attempts, and their nodes and
 edges were lost (homelab#332, D4).
 
-So every node and edge write takes a transaction-level advisory lock for each
+So each locked write takes a transaction-level advisory lock for each
 node id or edge identity, in sorted order, in its first statement
 (`pg_advisory_xact_lock`). A second writer of the same node waits for the first
 commit, and its Cypher statements then read the committed row. An edge locks
@@ -185,6 +185,9 @@ in transactions of that size. Each node stays atomic; a batch is not.
 The unique indexes stay. A write that still loses a race (a unique violation, a
 deadlock, a serialization failure, or `XX000` from a writer without the locks,
 such as `remove_belongs_to_set_tags`) runs again, up to five times.
+
+`locked_write` in `statements.py` is the one place of these rules, and each
+locked write calls it. `tests/test_locked_write.py` asserts them there.
 
 ## Coercion
 
