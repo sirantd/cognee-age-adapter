@@ -722,7 +722,7 @@ class AGEAdapter(GraphDBInterface):
 
     @asynccontextmanager
     async def _session(self, lock_keys: Iterable[int] = ()) -> AsyncIterator[_Session]:
-        """One transaction; yields the runner of its statements.
+        """One transaction; yields the ``_Session`` that sends its statements.
 
         With ``lock_keys``, the first statement takes their advisory locks, in
         sorted order (see ``_LOCK_SQL``). The transaction commits when the block
@@ -751,8 +751,8 @@ class AGEAdapter(GraphDBInterface):
         while True:
             attempt += 1
             try:
-                async with self._session(keys) as run:
-                    return await work(run)
+                async with self._session(keys) as session:
+                    return await work(session)
             except psycopg.Error as exc:
                 if not retry or attempt >= WRITE_ATTEMPTS or not _lost_a_race(exc):
                     raise
@@ -766,8 +766,8 @@ class AGEAdapter(GraphDBInterface):
     ) -> List[List[Dict[str, Any]]]:
         """Run ``statements`` in one transaction; the rows of each (see ``_in_transaction``)."""
 
-        async def work(run: _Session) -> List[List[Dict[str, Any]]]:
-            return [await run(query, params) for query, params in statements]
+        async def work(session: _Session) -> List[List[Dict[str, Any]]]:
+            return [await session(query, params) for query, params in statements]
 
         return await self._in_transaction(work, retry=retry, lock_keys=lock_keys)
 
@@ -1350,7 +1350,7 @@ class AGEAdapter(GraphDBInterface):
             )
             for edge in edges
         ]
-        ids = await self._in_transaction(lambda run: run.edge_ids(rows))
+        ids = await self._in_transaction(lambda session: session.edge_ids(rows))
         return [edge for edge, gid in zip(edges, ids) if gid is not None]
 
     async def get_edges(self, node_id: str) -> List[EdgeData]:
@@ -1454,10 +1454,10 @@ class AGEAdapter(GraphDBInterface):
         return []
 
     async def _read_node_provenance(
-        self, node_ids: List[str], run: _Session
+        self, node_ids: List[str], session: _Session
     ) -> Dict[str, Tuple[List[str], List[str]]]:
         """Return ``{node_id: (source_ref_keys, source_run_refs)}`` for existing nodes."""
-        rows = await run(
+        rows = await session(
             f"""
             UNWIND $ids AS wanted
             MATCH (n:{N}) WHERE n.id = wanted
@@ -1469,10 +1469,10 @@ class AGEAdapter(GraphDBInterface):
         )
         return {row["id"]: (_prov_list(row["keys"]), _prov_list(row["run_refs"])) for row in rows}
 
-    async def _write_node_provenance(self, batch: List[dict], run: _Session) -> None:
+    async def _write_node_provenance(self, batch: List[dict], session: _Session) -> None:
         if not batch:
             return
-        await run(
+        await session(
             f"""
             UNWIND $batch AS row
             MATCH (n:{N}) WHERE n.id = row.id
@@ -1485,10 +1485,10 @@ class AGEAdapter(GraphDBInterface):
         )
 
     async def _read_edge_provenance(
-        self, edges: List[EdgeIdentity], run: _Session
+        self, edges: List[EdgeIdentity], session: _Session
     ) -> Dict[EdgeIdentity, Tuple[List[str], List[str]]]:
         """Return ``{edge: (source_ref_keys, source_run_refs)}`` for existing edges."""
-        rows = await run.on_edges(
+        rows = await session.on_edges(
             [self._edge_identity_row(edge) for edge in edges],
             f"""
             RETURN a.id AS s, b.id AS t, r.{REL} AS rel,
@@ -1503,10 +1503,10 @@ class AGEAdapter(GraphDBInterface):
             for row in rows
         }
 
-    async def _write_edge_provenance(self, batch: List[dict], run: _Session) -> None:
+    async def _write_edge_provenance(self, batch: List[dict], session: _Session) -> None:
         if not batch:
             return
-        await run.on_edges(
+        await session.on_edges(
             sorted(batch, key=lambda row: (row["s"], row["t"], row["rel"])),
             """
             SET r.source_ref_keys = e.refs,
@@ -1545,8 +1545,8 @@ class AGEAdapter(GraphDBInterface):
             for part in _in_lock_batches(_dedupe(artifacts)):
                 for attempt in range(1, WRITE_ATTEMPTS + 1):
                     try:
-                        async with self._session(lock_keys(part)) as run:
-                            current = await read_provenance(list(part), run)
+                        async with self._session(lock_keys(part)) as session:
+                            current = await read_provenance(list(part), session)
                             batch = []
                             for identity, (keys, run_refs) in current.items():
                                 columns = transition(keys, run_refs)
@@ -1559,7 +1559,7 @@ class AGEAdapter(GraphDBInterface):
                                         "run_refs": columns.source_run_refs,
                                     }
                                 )
-                            await write_provenance(batch, run)
+                            await write_provenance(batch, session)
                         break
                     except psycopg.Error as exc:
                         if attempt >= WRITE_ATTEMPTS or not _lost_a_race(exc):
@@ -1653,7 +1653,9 @@ class AGEAdapter(GraphDBInterface):
             return
         rows = [self._edge_identity_row(edge) for edge in edges]
         # DELETE r, never DETACH DELETE: the endpoints are other datasets' nodes.
-        await self._in_transaction(lambda run: run.on_edges(rows, "DELETE r"), retry=True)
+        await self._in_transaction(
+            lambda session: session.on_edges(rows, "DELETE r"), retry=True
+        )
 
     async def get_node_delete_data(self, node_ids: list[str]) -> dict[str, NodeDeleteData]:
         if not node_ids:
@@ -1698,7 +1700,7 @@ class AGEAdapter(GraphDBInterface):
                    coalesce(r.source_run_ids, []) AS sri,
                    coalesce(r.source_run_refs, []) AS srr
             """
-        rows = await self._in_transaction(lambda run: run.on_edges(wanted, tail))
+        rows = await self._in_transaction(lambda session: session.on_edges(wanted, tail))
         # Lazy import: this helper lives in cognee's modules layer, whose package
         # __init__ reaches the graph engine. At delete time the cycle is closed.
         from cognee.modules.graph.utils.prepare_edges_for_storage import get_edge_retrieval_text
@@ -1941,11 +1943,10 @@ class AGEAdapter(GraphDBInterface):
         # As upstream's Postgres adapter: the narrowing is exact only in UTF8, and it
         # is worth it only while more edges remain than texts are asked. After a
         # dataset delete the texts can outnumber the edges left; then read them all.
-        [(is_utf8, remaining)] = await self.statement_runner.run(
-            Statement(
-                Purpose.EDGE_TEXTS_PROBE, self._edge_texts_probe_sql, {"asked": len(wanted)}
-            )
+        probe = Statement(
+            Purpose.EDGE_TEXTS_PROBE, self._edge_texts_probe_sql, {"asked": len(wanted)}
         )
+        is_utf8, remaining = (await self.statement_runner.run(probe))[0]
         if is_utf8 and remaining == len(wanted):
             read = Statement(
                 Purpose.EDGE_TEXTS,

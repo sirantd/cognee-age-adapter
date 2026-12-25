@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import random
 from collections import Counter
+from contextlib import contextmanager
 from uuid import uuid4
 
 import pytest
@@ -54,21 +55,35 @@ async def second_writer(adapter):
 ONE_ADD_NODES = [Purpose.LOCK, Purpose.CYPHER, Purpose.CYPHER]
 
 
-def _hold_after(adapter, nth: int, held: asyncio.Event):
+# The longest wait for a hold, in seconds. A hold that never starts must fail the
+# test and not stop the run.
+HOLD_TIMEOUT = 10
+
+
+@contextmanager
+def _hold_after(adapter, nth: int, content: str, held: asyncio.Event):
     """Keep the transaction of ``adapter`` open for 0.5 s after the ``nth``
-    Cypher statement of the block, so a second writer runs into it."""
-    cypher_statements = 0
+    Cypher statement of the block, so a second writer runs into it.
+
+    🚨 The held statement must have ``content``. So a new statement before it
+    fails the test, and does not move the hold with no sign. The assertion is at
+    the end of the block, because both writers must finish first.
+    """
+    cypher = []
 
     async def hold(statement, send):
-        nonlocal cypher_statements
         rows = await send(statement)
-        cypher_statements += statement.purpose is Purpose.CYPHER
-        if cypher_statements == nth and not held.is_set():
-            held.set()
-            await asyncio.sleep(0.5)
+        if statement.purpose is Purpose.CYPHER:
+            cypher.append(statement)
+            if len(cypher) == nth:
+                held.set()
+                await asyncio.sleep(0.5)
         return rows
 
-    return conftest.observed_by(adapter, hold)
+    with conftest.observed_by(adapter, hold):
+        yield
+    assert len(cypher) >= nth, f"{len(cypher)} Cypher statements, and no number {nth} to hold"
+    assert content in cypher[nth - 1].text, f"held another statement:\n{cypher[nth - 1].text}"
 
 
 async def test_a_concurrent_create_of_one_id_waits_and_is_not_retried(adapter, second_writer):
@@ -76,13 +91,17 @@ async def test_a_concurrent_create_of_one_id_waits_and_is_not_retried(adapter, s
     created = asyncio.Event()
 
     async def writer_b():
-        await created.wait()
+        await asyncio.wait_for(created.wait(), HOLD_TIMEOUT)
         await second_writer.add_nodes([_Ent(id=node_id, name="B", summary="from B")])
 
     # The first Cypher statement of add_nodes creates the absent ids. A's insert
     # of node_id is then uncommitted, and B's lock of the same id waits for A's
     # commit while A sleeps.
-    with _hold_after(adapter, 1, created), conftest.recorded(second_writer) as b_statements:
+    create = f"CREATE (:{NODE_LABEL} "
+    with (
+        _hold_after(adapter, 1, create, created),
+        conftest.recorded(second_writer) as b_statements,
+    ):
         # return_exceptions: both writers finish before an assertion can fail, so a
         # failed B never leaves A's transaction open under the graph teardown.
         results = await asyncio.gather(
@@ -110,11 +129,14 @@ async def test_a_concurrent_update_of_one_node_waits_and_is_not_retried(adapter,
     held = asyncio.Event()
 
     async def writer_b():
-        await held.wait()
+        await asyncio.wait_for(held.wait(), HOLD_TIMEOUT)
         await second_writer.add_nodes([_Ent(id=node_id, name="B")])
 
     # The second Cypher statement of add_nodes updates the nodes.
-    with _hold_after(adapter, 2, held), conftest.recorded(second_writer) as b_statements:
+    with (
+        _hold_after(adapter, 2, "SET n += ", held),
+        conftest.recorded(second_writer) as b_statements,
+    ):
         results = await asyncio.gather(
             adapter.add_nodes([_Ent(id=node_id, name="A")]), writer_b(), return_exceptions=True
         )
@@ -134,11 +156,11 @@ async def test_attaches_from_two_processes_keep_both_owner_keys(adapter, second_
     held = asyncio.Event()
 
     async def writer_b():
-        await held.wait()
+        await asyncio.wait_for(held.wait(), HOLD_TIMEOUT)
         await second_writer.attach_node_source_refs([str(node.id)], [key_b])
 
     # The second Cypher statement of an attach writes the provenance.
-    with _hold_after(adapter, 2, held):
+    with _hold_after(adapter, 2, "SET n.source_ref_keys = ", held):
         results = await asyncio.gather(
             adapter.attach_node_source_refs([str(node.id)], [key_a]),
             writer_b(),
