@@ -61,21 +61,18 @@ from typing import (
     Dict,
     Iterable,
     List,
-    LiteralString,
     Optional,
     Sequence,
     Set,
     Tuple,
     Type,
     Union,
-    cast,
 )
 from uuid import UUID
 
 import psycopg
 from psycopg import errors
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
-from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
 from cognee.infrastructure.databases.graph.graph_db_interface import GraphDBInterface
 from cognee.infrastructure.databases.provenance import (
@@ -111,13 +108,12 @@ from .constants import (
     NODE_BTREE_INDEXES,
     NODE_GIN_INDEXES,
     NODE_LABEL,
-    POOL_MAX_SIZE,
-    POOL_MIN_SIZE,
     PROVENANCE_COLUMNS,
     RELATIONSHIP_PROPERTY,
     WRITE_ATTEMPTS,
 )
 from .cypher import AGTYPE, compose, return_columns, validate_graph_name
+from .statements import PostgresRunner, Purpose, Run, Statement, StatementRunner
 
 logger = get_logger("AGEAdapter")
 
@@ -191,9 +187,6 @@ def _slices(items: Sequence[Any], size: int) -> List[Sequence[Any]]:
 def _in_lock_batches(items: Sequence[Any]) -> List[Sequence[Any]]:
     return _slices(items, LOCK_BATCH)
 
-
-# How long the first connection may take before initialize() reports the cause.
-_POOL_OPEN_TIMEOUT = 15.0
 
 N = NODE_LABEL
 E = EDGE_LABEL
@@ -368,12 +361,12 @@ class _Session:
     A call runs one Cypher statement: ``(query, params) -> rows``.
     """
 
-    def __init__(self, adapter: "AGEAdapter", cursor: psycopg.AsyncCursor):
+    def __init__(self, adapter: "AGEAdapter", run: Run):
         self._adapter = adapter
-        self._cursor = cursor
+        self._run = run
 
     async def __call__(self, query: str, params: Optional[dict] = None) -> List[Dict[str, Any]]:
-        return await self._adapter._cypher(self._cursor, query, params)
+        return await self._adapter._cypher(self._run, query, params)
 
     async def edge_ids(self, rows: Sequence[dict]) -> List[Optional[int]]:
         """The graphid of the edge of each row (``s``, ``t``, ``rel``), or None."""
@@ -381,8 +374,8 @@ class _Session:
             return []
         # NUL is scrubbed as _cypher scrubs it, so a key finds what a write stored.
         columns = [[scrub_nul(str(row[key])) for row in rows] for key in ("s", "t", "rel")]
-        await self._adapter._execute(self._cursor, self._adapter._edge_id_sql, columns)
-        found = {position: gid for position, gid in await self._cursor.fetchall()}
+        gids = await self._run(Statement(Purpose.EDGE_IDS, self._adapter._edge_id_sql, columns))
+        found = {position: gid for position, gid in gids}
         return [
             int(gid) if (gid := found.get(position)) is not None else None
             for position in range(1, len(rows) + 1)
@@ -609,6 +602,8 @@ class AGEAdapter(GraphDBInterface):
         host: Optional[str] = None,
         port: Union[int, str, None] = None,
         postgres_database: Optional[str] = None,
+        *,
+        make_statement_runner: Callable[[str, str], StatementRunner] = PostgresRunner,
     ):
         """Prepare a connection pool to PostgreSQL and select the AGE graph.
 
@@ -631,6 +626,9 @@ class AGEAdapter(GraphDBInterface):
           name, ``cognee_graph``, for the database and for the graph.
         * ``graph_database_key`` has no PostgreSQL meaning. cognee passes it
           always, so it is accepted, and a value that is set is warned about.
+        * ``make_statement_runner`` makes the ``statement_runner`` of this
+          adapter from the connection string and the pool name. cognee never
+          passes it; a test passes its own runner (``statements.py``).
 
         📌 The port is **not** changed from cognee's unset sentinel (``123``). A
         missing ``GRAPH_DATABASE_PORT`` is then a refused connection on port 123,
@@ -683,10 +681,10 @@ class AGEAdapter(GraphDBInterface):
         # exist`). A client setting here would hide a role that lacks it.
         settings["application_name"] = "cognee-age-adapter"
 
-        self._conninfo = make_conninfo(url, **settings)
-        self._pool = self._new_pool()
-        self._pool_lock = asyncio.Lock()
-        self._pool_open = False
+        # Every statement of this adapter goes through this one object.
+        self.statement_runner = make_statement_runner(
+            make_conninfo(url, **settings), f"cognee-age-{self._graph_name}"
+        )
         # Serializes the read-modify-write of the explicit attach/remove
         # source-ref calls, and the folded writes that race them.
         self._source_ref_change_lock = asyncio.Lock()
@@ -694,62 +692,11 @@ class AGEAdapter(GraphDBInterface):
         self._initialized = False
 
     # ------------------------------------------------------------------
-    # Connection and statements
+    # Statements
     # ------------------------------------------------------------------
 
-    def _new_pool(self) -> AsyncConnectionPool:
-        """Make a pool that is not open yet.
-
-        🚨 psycopg_pool cannot open a pool again after a close. Each close puts
-        a new pool in its place, or every later call fails with ``PoolClosed``.
-        """
-        return AsyncConnectionPool(
-            self._conninfo,
-            min_size=POOL_MIN_SIZE,
-            max_size=POOL_MAX_SIZE,
-            open=False,
-            kwargs={"autocommit": True},
-            # The shared PostgreSQL app restarts for its own maintenance. A
-            # connection from before a restart is replaced, not handed out dead.
-            check=AsyncConnectionPool.check_connection,
-            name=f"cognee-age-{self._graph_name}",
-        )
-
-    async def _open_pool(self) -> None:
-        if self._pool_open:
-            return
-        async with self._pool_lock:
-            if self._pool_open:
-                return
-            try:
-                await self._pool.open(wait=True, timeout=_POOL_OPEN_TIMEOUT)
-            except PoolTimeout:
-                # The server can be down for a restart. The new pool lets the
-                # next call try again. 🚨 Replace it before the probe below,
-                # because the probe raises.
-                await self._pool.close()
-                self._pool = self._new_pool()
-                # The pool only says "initialization incomplete". One direct
-                # connection raises the real cause: a wrong host, password or
-                # database, or a role without the AGE preload.
-                async with await psycopg.AsyncConnection.connect(self._conninfo):
-                    pass
-                raise
-            self._pool_open = True
-
-    async def _execute(self, cursor: psycopg.AsyncCursor, sql: str, args: Any) -> None:
-        """The one place that sends SQL. The plan tests record what passes here.
-
-        The SQL is composed, not literal: ``compose()`` validates the graph name
-        and keeps the Cypher text inside its dollar quotes, and every value is
-        a bound parameter. The cast says so to the type checker.
-        """
-        await cursor.execute(cast(LiteralString, sql), args)
-
-    async def _cypher(
-        self, cursor: psycopg.AsyncCursor, query: str, params: Optional[dict]
-    ) -> List[Dict[str, Any]]:
-        """Run one Cypher query on ``cursor``; rows as dicts keyed by column name.
+    async def _cypher(self, run: Run, query: str, params: Optional[dict]) -> List[Dict[str, Any]]:
+        """Send one Cypher query with ``run``; rows as dicts keyed by column name.
 
         🚨 **NUL is scrubbed here**, at the one boundary. PostgreSQL text cannot
         hold it, and it can arrive on paths that never build a property map: a
@@ -762,34 +709,30 @@ class AGEAdapter(GraphDBInterface):
         if scrubbed is not given:  # scrub_nul returns its input untouched otherwise
             logger.warning("Stripped NUL byte(s) from query parameters before sending")
         columns = return_columns(query)
-        await self._execute(
-            cursor,
-            compose(self._graph_name, query, columns),
-            (json.dumps(scrubbed, default=str),),
+        rows = await run(
+            Statement(
+                Purpose.CYPHER,
+                compose(self._graph_name, query, columns),
+                (json.dumps(scrubbed, default=str),),
+            )
         )
         if not columns:
             return []
-        return [
-            {name: agtype.parse(value) for name, value in zip(columns, row)}
-            for row in await cursor.fetchall()
-        ]
+        return [{name: agtype.parse(value) for name, value in zip(columns, row)} for row in rows]
 
     @asynccontextmanager
     async def _session(self, lock_keys: Iterable[int] = ()) -> AsyncIterator[_Session]:
-        """One transaction; yields the runner of its statements.
+        """One transaction; yields the ``_Session`` that sends its statements.
 
         With ``lock_keys``, the first statement takes their advisory locks, in
         sorted order (see ``_LOCK_SQL``). The transaction commits when the block
         ends, and that also releases the locks.
         """
-        await self._open_pool()
-        async with self._pool.connection() as conn:
-            async with conn.transaction():
-                async with conn.cursor() as cursor:
-                    keys = sorted(set(lock_keys))
-                    if keys:
-                        await self._execute(cursor, _LOCK_SQL, (keys,))
-                    yield _Session(self, cursor)
+        async with self.statement_runner.transaction() as run:
+            keys = sorted(set(lock_keys))
+            if keys:
+                await run(Statement(Purpose.LOCK, _LOCK_SQL, (keys,)))
+            yield _Session(self, run)
 
     async def _in_transaction(
         self,
@@ -808,8 +751,8 @@ class AGEAdapter(GraphDBInterface):
         while True:
             attempt += 1
             try:
-                async with self._session(keys) as run:
-                    return await work(run)
+                async with self._session(keys) as session:
+                    return await work(session)
             except psycopg.Error as exc:
                 if not retry or attempt >= WRITE_ATTEMPTS or not _lost_a_race(exc):
                     raise
@@ -823,8 +766,8 @@ class AGEAdapter(GraphDBInterface):
     ) -> List[List[Dict[str, Any]]]:
         """Run ``statements`` in one transaction; the rows of each (see ``_in_transaction``)."""
 
-        async def work(run: _Session) -> List[List[Dict[str, Any]]]:
-            return [await run(query, params) for query, params in statements]
+        async def work(session: _Session) -> List[List[Dict[str, Any]]]:
+            return [await session(query, params) for query, params in statements]
 
         return await self._in_transaction(work, retry=retry, lock_keys=lock_keys)
 
@@ -857,24 +800,13 @@ class AGEAdapter(GraphDBInterface):
         """
         return (await self._transaction([(query, params)]))[0]
 
-    async def _sql(self, sql: str, args: Any = None) -> List[Tuple[Any, ...]]:
-        """Run one SQL statement outside Cypher (graph and index management)."""
-        await self._open_pool()
-        async with self._pool.connection() as conn:
-            async with conn.cursor() as cursor:
-                await self._execute(cursor, sql, args)
-                return await cursor.fetchall() if cursor.description else []
-
     async def close(self) -> None:
         """Close the pool. The next call opens a new pool.
 
         The contract fixture calls this after every case. ``initialize()`` does
         not run again: the graph, its labels and its indexes stay on the server.
         """
-        async with self._pool_lock:
-            await self._pool.close()
-            self._pool = self._new_pool()
-            self._pool_open = False
+        await self.statement_runner.close()
 
     async def initialize(self) -> None:
         """Create the graph, its three labels and every index, if absent.
@@ -904,8 +836,8 @@ class AGEAdapter(GraphDBInterface):
             "SELECT ag_catalog.create_vlabel(%s, %s)", (graph, METADATA_LABEL)
         )
         await self._create_if_absent("SELECT ag_catalog.create_elabel(%s, %s)", (graph, E))
-        for statement in self._index_statements():
-            await self._sql(statement)
+        for sql in self._index_statements():
+            await self.statement_runner.run(Statement(Purpose.SCHEMA, sql))
         self._initialized = True
 
     async def _create_if_absent(self, sql: str, args: Tuple[str, ...]) -> None:
@@ -916,7 +848,7 @@ class AGEAdapter(GraphDBInterface):
         and the text ``... already exists``.
         """
         try:
-            await self._sql(sql, args)
+            await self.statement_runner.run(Statement(Purpose.SCHEMA, sql, args))
         except errors.InvalidSchemaName as exc:
             if "already exists" not in str(exc):
                 raise
@@ -1418,7 +1350,7 @@ class AGEAdapter(GraphDBInterface):
             )
             for edge in edges
         ]
-        ids = await self._in_transaction(lambda run: run.edge_ids(rows))
+        ids = await self._in_transaction(lambda session: session.edge_ids(rows))
         return [edge for edge, gid in zip(edges, ids) if gid is not None]
 
     async def get_edges(self, node_id: str) -> List[EdgeData]:
@@ -1451,7 +1383,9 @@ class AGEAdapter(GraphDBInterface):
         ids = _dedupe(str(node_id) for node_id in node_ids)
         if not ids:
             return {}
-        rows = await self._sql(self._count_relations_sql, (ids, at_most, at_most))
+        rows = await self.statement_runner.run(
+            Statement(Purpose.COUNT_RELATIONS, self._count_relations_sql, (ids, at_most, at_most))
+        )
         counts = {node_id: min(int(count), at_most) for node_id, count in rows}
         return {node_id: counts.get(node_id, 0) for node_id in ids}
 
@@ -1470,7 +1404,9 @@ class AGEAdapter(GraphDBInterface):
         second = _dedupe(str(node_id) for node_id in other_ids)
         if not first or not second:
             return [], []
-        gids = await self._sql(self._edges_between_sql, (first, second))
+        gids = await self.statement_runner.run(
+            Statement(Purpose.EDGES_BETWEEN, self._edges_between_sql, (first, second))
+        )
         if not gids:
             return [], []
         edge_rows = await self.query(
@@ -1518,10 +1454,10 @@ class AGEAdapter(GraphDBInterface):
         return []
 
     async def _read_node_provenance(
-        self, node_ids: List[str], run: _Session
+        self, node_ids: List[str], session: _Session
     ) -> Dict[str, Tuple[List[str], List[str]]]:
         """Return ``{node_id: (source_ref_keys, source_run_refs)}`` for existing nodes."""
-        rows = await run(
+        rows = await session(
             f"""
             UNWIND $ids AS wanted
             MATCH (n:{N}) WHERE n.id = wanted
@@ -1533,10 +1469,10 @@ class AGEAdapter(GraphDBInterface):
         )
         return {row["id"]: (_prov_list(row["keys"]), _prov_list(row["run_refs"])) for row in rows}
 
-    async def _write_node_provenance(self, batch: List[dict], run: _Session) -> None:
+    async def _write_node_provenance(self, batch: List[dict], session: _Session) -> None:
         if not batch:
             return
-        await run(
+        await session(
             f"""
             UNWIND $batch AS row
             MATCH (n:{N}) WHERE n.id = row.id
@@ -1549,10 +1485,10 @@ class AGEAdapter(GraphDBInterface):
         )
 
     async def _read_edge_provenance(
-        self, edges: List[EdgeIdentity], run: _Session
+        self, edges: List[EdgeIdentity], session: _Session
     ) -> Dict[EdgeIdentity, Tuple[List[str], List[str]]]:
         """Return ``{edge: (source_ref_keys, source_run_refs)}`` for existing edges."""
-        rows = await run.on_edges(
+        rows = await session.on_edges(
             [self._edge_identity_row(edge) for edge in edges],
             f"""
             RETURN a.id AS s, b.id AS t, r.{REL} AS rel,
@@ -1567,10 +1503,10 @@ class AGEAdapter(GraphDBInterface):
             for row in rows
         }
 
-    async def _write_edge_provenance(self, batch: List[dict], run: _Session) -> None:
+    async def _write_edge_provenance(self, batch: List[dict], session: _Session) -> None:
         if not batch:
             return
-        await run.on_edges(
+        await session.on_edges(
             sorted(batch, key=lambda row: (row["s"], row["t"], row["rel"])),
             """
             SET r.source_ref_keys = e.refs,
@@ -1609,8 +1545,8 @@ class AGEAdapter(GraphDBInterface):
             for part in _in_lock_batches(_dedupe(artifacts)):
                 for attempt in range(1, WRITE_ATTEMPTS + 1):
                     try:
-                        async with self._session(lock_keys(part)) as run:
-                            current = await read_provenance(list(part), run)
+                        async with self._session(lock_keys(part)) as session:
+                            current = await read_provenance(list(part), session)
                             batch = []
                             for identity, (keys, run_refs) in current.items():
                                 columns = transition(keys, run_refs)
@@ -1623,7 +1559,7 @@ class AGEAdapter(GraphDBInterface):
                                         "run_refs": columns.source_run_refs,
                                     }
                                 )
-                            await write_provenance(batch, run)
+                            await write_provenance(batch, session)
                         break
                     except psycopg.Error as exc:
                         if attempt >= WRITE_ATTEMPTS or not _lost_a_race(exc):
@@ -1717,7 +1653,9 @@ class AGEAdapter(GraphDBInterface):
             return
         rows = [self._edge_identity_row(edge) for edge in edges]
         # DELETE r, never DETACH DELETE: the endpoints are other datasets' nodes.
-        await self._in_transaction(lambda run: run.on_edges(rows, "DELETE r"), retry=True)
+        await self._in_transaction(
+            lambda session: session.on_edges(rows, "DELETE r"), retry=True
+        )
 
     async def get_node_delete_data(self, node_ids: list[str]) -> dict[str, NodeDeleteData]:
         if not node_ids:
@@ -1762,7 +1700,7 @@ class AGEAdapter(GraphDBInterface):
                    coalesce(r.source_run_ids, []) AS sri,
                    coalesce(r.source_run_refs, []) AS srr
             """
-        rows = await self._in_transaction(lambda run: run.on_edges(wanted, tail))
+        rows = await self._in_transaction(lambda session: session.on_edges(wanted, tail))
         # Lazy import: this helper lives in cognee's modules layer, whose package
         # __init__ reaches the graph engine. At delete time the cycle is closed.
         from cognee.modules.graph.utils.prepare_edges_for_storage import get_edge_retrieval_text
@@ -2005,16 +1943,19 @@ class AGEAdapter(GraphDBInterface):
         # As upstream's Postgres adapter: the narrowing is exact only in UTF8, and it
         # is worth it only while more edges remain than texts are asked. After a
         # dataset delete the texts can outnumber the edges left; then read them all.
-        is_utf8, remaining = (
-            await self._sql(self._edge_texts_probe_sql, {"asked": len(wanted)})
-        )[0]
+        probe = Statement(
+            Purpose.EDGE_TEXTS_PROBE, self._edge_texts_probe_sql, {"asked": len(wanted)}
+        )
+        is_utf8, remaining = (await self.statement_runner.run(probe))[0]
         if is_utf8 and remaining == len(wanted):
-            rows = await self._sql(
+            read = Statement(
+                Purpose.EDGE_TEXTS,
                 self._edge_texts_sql,
                 {"whitespace": _PYTHON_WHITESPACE, "edge_texts": sorted(wanted)},
             )
         else:
-            rows = await self._sql(self._edge_texts_all_sql)
+            read = Statement(Purpose.EDGE_TEXTS_ALL, self._edge_texts_all_sql)
+        rows = await self.statement_runner.run(read)
         in_use: set[str] = set()
         for edge_text, relationship_name in rows:
             text = get_edge_retrieval_text(agtype.parse(edge_text), agtype.parse(relationship_name))

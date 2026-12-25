@@ -45,7 +45,6 @@ that workload calls ``delete_graph``.
 
 from __future__ import annotations
 
-import json
 import os
 from collections import Counter
 from typing import Any, Callable, Dict, List
@@ -57,8 +56,10 @@ from psycopg import sql
 from cognee.infrastructure.databases.provenance import EdgeIdentity, parse_source_ref_key
 
 from cognee_age_adapter.constants import EDGE_LABEL, NODE_LABEL
+from cognee_age_adapter.statements import Purpose, Statement
 
 import conftest
+from statement_runners import cypher_parameters
 
 pytestmark = [pytest.mark.integration, pytest.mark.production_copy, pytest.mark.asyncio]
 
@@ -75,13 +76,13 @@ SLACK = 1000
 STATEMENT_TIMEOUT_MS = 120_000
 
 # The statements that read the whole dataset by design: the statements of the
-# per-document lookups that filter on the dataset GIN index. Each may read each
-# label once.
+# per-document lookups with a dataset id and no id list. Each may read each label
+# once, and each must filter on the dataset GIN index (DATASET_CONDITION).
 # * The node pass reads every node of the dataset: the data id is only a
 #   substring of a chunk-scope key, and no index serves CONTAINS.
 # * The chunk sweep reads every edge of the dataset: create_chunk_associations
 #   stamps a document's key on a chunk edge between OTHER documents' chunks.
-DATASET_MARKER = "source_dataset_ids @> [$dataset_id]"
+DATASET_CONDITION = "source_dataset_ids @> [$dataset_id]"
 DATASET_WIDE_PROBES = frozenset({"document_smallest", "document_typical", "document_largest"})
 
 LABEL_TABLES = (NODE_LABEL, EDGE_LABEL)
@@ -357,61 +358,41 @@ def test_every_public_read_is_probed_or_excluded_by_name():
     )
 
 
-async def _record(adapter, call) -> List[tuple]:
-    """The Cypher statements and the SQL reads (the edge-id lookup, D5, and the
-    bounded reads of cognee 1.6.12) that ``call`` sends."""
-    sent = conftest.record_sql(adapter)
-    try:
+async def _record(adapter, call) -> List[Statement]:
+    """The data statements that ``call`` sends."""
+    with conftest.recorded(adapter) as sent:
         await call
-    finally:
-        del adapter._execute
-    return [
-        (text, args) for text, args in sent if _is_cypher(text) or text in _sql_reads(adapter)
-    ]
+    return [statement for statement in sent if statement.purpose.is_data]
 
 
-def _sql_reads(adapter) -> tuple:
-    return (adapter._edge_id_sql, adapter._count_relations_sql, adapter._edges_between_sql)
-
-
-def _is_cypher(statement: str) -> bool:
-    return statement.startswith("SELECT * FROM ag_catalog.cypher")
-
-
-def _cypher_text(statement: str) -> str:
-    """The Cypher text of a Cypher statement; the SQL of any other statement."""
-    return statement.split("$cypher$")[1] if _is_cypher(statement) else statement
-
-
-def _parameters(adapter, statement: str, args) -> dict:
+def _parameters(statement: Statement) -> dict:
     """The parameter map of a Cypher statement; the ids of a bounded read; none else.
 
     A bounded read gets the budget of an id list: its ids and all their edges.
     """
-    if _is_cypher(statement):
-        return json.loads(args[0])
-    if statement == adapter._count_relations_sql:
-        return {"ids": list(args[0])}
-    if statement == adapter._edges_between_sql:
-        return {"ids": list(dict.fromkeys([*args[0], *args[1]]))}
-    return {}
+    if statement.purpose is Purpose.COUNT_RELATIONS:
+        return {"ids": list(statement.args[0])}
+    if statement.purpose is Purpose.EDGES_BETWEEN:
+        return {"ids": list(dict.fromkeys([*statement.args[0], *statement.args[1]]))}
+    return cypher_parameters(statement)
 
 
-def _explain(conn: psycopg.Connection, statement: str, args, generic: bool) -> dict:
+def _explain(conn: psycopg.Connection, statement: Statement, generic: bool) -> dict:
     """``EXPLAIN (ANALYZE, BUFFERS)`` of one recorded statement, as a custom or a generic plan."""
     options = "ANALYZE, BUFFERS, FORMAT JSON"
     if not generic:
-        return conn.execute(f"EXPLAIN ({options}) {statement}", args).fetchone()[0][0]
-    if _is_cypher(statement):
+        explain = f"EXPLAIN ({options}) {statement.text}"
+        return conn.execute(explain, statement.args).fetchone()[0][0]
+    if statement.purpose is Purpose.CYPHER:
         # The recorded SQL binds the parameter map as the last ``%s``, and
         # doubles every ``%`` of the Cypher text for psycopg. A PREPARE is sent
         # without parameters, so the text is sent as it is: undo both.
-        head, tail = statement.rsplit(", %s) AS (", 1)
+        head, tail = statement.text.rsplit(", %s) AS (", 1)
         prepared = (head + ", $1) AS (" + tail).replace("%%", "%")
         types = "(ag_catalog.agtype)"
     else:
         # The SQL reads: each ``%s`` is cast, so PREPARE infers the types.
-        pieces = statement.split("%s")
+        pieces = statement.text.split("%s")
         prepared = pieces[0] + "".join(f"${n}{piece}" for n, piece in enumerate(pieces[1:], 1))
         types = ""
     conn.execute("SET plan_cache_mode = force_generic_plan")
@@ -419,7 +400,7 @@ def _explain(conn: psycopg.Connection, statement: str, args, generic: bool) -> d
     try:
         # A literal, not a parameter: EXECUTE takes its arguments as expressions.
         execute = sql.SQL("EXPLAIN ({}) EXECUTE probe({})").format(
-            sql.SQL(options), sql.SQL(", ").join(sql.Literal(arg) for arg in args)
+            sql.SQL(options), sql.SQL(", ").join(sql.Literal(arg) for arg in statement.args)
         )
         return conn.execute(execute).fetchone()[0][0]
     finally:
@@ -487,12 +468,15 @@ def _whole_labels(conn: psycopg.Connection) -> int:
     return int(row[0])
 
 
-def _budget(conn, probe: str, cypher: str, params: dict, returned: int) -> tuple[int, str]:
+def _budget(conn, probe: str, statement: Statement, returned: int) -> tuple[int, str]:
+    params = _parameters(statement)
     ids = params.get("anchor_ids", params.get("ids"))
     if ids is not None:
         work = _incident_edges(conn, ids)
         return FACTOR * work + SLACK, f"{len(ids)} ids, {work} nodes and edges"
-    if DATASET_MARKER in cypher and probe in DATASET_WIDE_PROBES:
+    if "dataset_id" in params and probe in DATASET_WIDE_PROBES:
+        # Only a read that the GIN index can serve gets the budget of the dataset.
+        assert DATASET_CONDITION in statement.text, statement.text
         return _whole_labels(conn), "dataset-wide by design"
     return FACTOR * returned + SLACK, f"{returned} rows returned"
 
@@ -519,22 +503,23 @@ async def test_each_read_follows_its_input_at_production_size(copy_adapter, prob
 
     problems = []
     with conftest.connect() as conn:
-        for statement, args in statements:
-            cypher = _cypher_text(statement)
-            params = _parameters(copy_adapter, statement, args)
+        for statement in statements:
             for generic in (False, True):
-                plan = _explain(conn, statement, args, generic)
+                plan = _explain(conn, statement, generic)
                 kind = "generic" if generic else "custom"
                 read = _label_rows(plan["Plan"])
                 returned = round(plan["Plan"].get("Actual Rows", 0))
-                budget, basis = _budget(conn, probe, cypher, params, returned)
+                budget, basis = _budget(conn, probe, statement, returned)
                 if read > budget:
                     problems.append(
                         f"{kind} plan read {read} label rows, budget {budget} ({basis}), "
-                        f"{plan['Execution Time']:.0f} ms:\n{' '.join(cypher.split())}"
+                        f"{plan['Execution Time']:.0f} ms:\n{' '.join(statement.text.split())}"
                     )
                 # D5: the index choice of the edge-id lookup is a cost decision.
-                scans = _edge_scans(plan["Plan"])
-                if statement == copy_adapter._edge_id_sql and scans != [("Index Scan", "edge_identity")]:
-                    problems.append(f"{kind} plan of the edge-id lookup scans the edges with {scans}")
+                if statement.purpose is Purpose.EDGE_IDS:
+                    scans = _edge_scans(plan["Plan"])
+                    if scans != [("Index Scan", "edge_identity")]:
+                        problems.append(
+                            f"{kind} plan of the edge-id lookup scans the edges with {scans}"
+                        )
     assert not problems, f"[{probe}]\n" + "\n\n".join(problems)

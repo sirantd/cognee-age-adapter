@@ -37,6 +37,7 @@ import cognee_age_adapter.adapter as adapter_module
 from cognee_age_adapter import NODE_LABEL
 
 import conftest
+from statement_runners import cypher_parameters
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -175,14 +176,11 @@ async def test_anchor_slices_and_no_dataset_index_condition(adapter, world, monk
     anchored read checks the dataset after the anchor, and goes in slices of
     ANCHOR_BATCH anchors. Slices of one anchor must give the oracle's result."""
     monkeypatch.setattr(adapter_module, "ANCHOR_BATCH", 1)
-    sent = conftest.record_sql(adapter)
-    try:
+    with conftest.recorded(adapter) as sent:
         for dataset_id in world["datasets"]:
             for data_id in world["documents"]:
                 await _assert_matches_oracle(adapter, dataset_id, data_id)
-    finally:
-        del adapter._execute
-    anchored = [sql for sql, args in sent if "$anchor_ids" in sql]
+    anchored = [s.text for s in sent if "anchor_ids" in cypher_parameters(s)]
     assert len(anchored) > len(world["datasets"]) * len(world["documents"]), "one slice per anchor"
     assert not [sql for sql in anchored if "source_dataset_ids @>" in sql], anchored[0]
 

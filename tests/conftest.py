@@ -16,13 +16,16 @@ from __future__ import annotations
 
 import os
 import uuid
-from contextlib import asynccontextmanager
-from typing import NoReturn
+from contextlib import asynccontextmanager, contextmanager
+from typing import ContextManager, Iterator, NoReturn
 
 import psycopg
 import pytest
 
 from cognee_age_adapter import AGEAdapter
+from cognee_age_adapter.statements import Rows, Run, Statement
+
+from statement_runners import ObservedRunner, Observer
 
 HOST = os.getenv("AGE_HOST", "127.0.0.1")
 PORT = int(os.getenv("AGE_PORT", "5432"))
@@ -54,7 +57,15 @@ def drop_graph(name: str) -> None:
             pass  # the graph was never created
 
 
+def index_names(graph_name: str) -> set[str]:
+    """The indexes of the graph, from the catalog."""
+    with connect() as conn:
+        rows = conn.execute("SELECT indexname FROM pg_indexes WHERE schemaname = %s", (graph_name,))
+        return {name for (name,) in rows}
+
+
 def new_adapter(graph_name: str) -> AGEAdapter:
+    """An adapter on the test server. Its statements can be observed (``recorded``)."""
     return AGEAdapter(
         host=HOST,
         port=PORT,
@@ -62,25 +73,32 @@ def new_adapter(graph_name: str) -> AGEAdapter:
         graph_database_password=PASSWORD,
         postgres_database=DATABASE,
         graph_database_name=graph_name,
+        make_statement_runner=ObservedRunner,
     )
 
 
-def record_sql(adapter: AGEAdapter) -> list:
-    """Record every ``(sql, args)`` that ``adapter`` sends from now on.
+def observed_by(adapter: AGEAdapter, observer: Observer) -> ContextManager[None]:
+    """Show ``observer`` each statement that ``adapter`` sends inside the block."""
+    runner = adapter.statement_runner
+    assert isinstance(runner, ObservedRunner), "new_adapter makes an adapter that can be observed"
+    return runner.observed_by(observer)
 
-    Wraps ``_execute``, the one place the adapter sends SQL, so the recorded
-    statement is exactly what PostgreSQL receives. ``del adapter._execute``
-    stops the recording.
+
+@contextmanager
+def recorded(adapter: AGEAdapter) -> Iterator[list[Statement]]:
+    """Record every statement that ``adapter`` sends inside the block.
+
+    Each one is exactly what PostgreSQL receives. A statement that fails is in
+    the list too.
     """
-    sent: list = []
-    original = adapter._execute
+    sent: list[Statement] = []
 
-    async def recording(cursor, sql, args):
-        sent.append((sql, args))
-        await original(cursor, sql, args)
+    async def record(statement: Statement, send: Run) -> Rows:
+        sent.append(statement)
+        return await send(statement)
 
-    adapter._execute = recording
-    return sent
+    with observed_by(adapter, record):
+        yield sent
 
 
 @asynccontextmanager

@@ -60,7 +60,7 @@ class _RecordingPool:
 
 @pytest.fixture
 def recording_pool(monkeypatch):
-    monkeypatch.setattr("cognee_age_adapter.adapter.AsyncConnectionPool", _RecordingPool)
+    monkeypatch.setattr("cognee_age_adapter.statements.AsyncConnectionPool", _RecordingPool)
     _RecordingPool.last = None
     return _RecordingPool
 
@@ -236,13 +236,7 @@ async def test_cognee_factory_builds_a_working_indexed_engine():
             await engine.initialize()
         except OSError as exc:
             conftest.unreachable(exc)
-        indexes = {
-            row[0]
-            for row in await engine._sql(
-                "SELECT indexname FROM pg_indexes WHERE schemaname = %s", (graph_name,)
-            )
-        }
-        assert {"node_id_btree", "edge_identity"} <= indexes
+        assert {"node_id_btree", "edge_identity"} <= conftest.index_names(graph_name)
     finally:
         await engine.close()
         conftest.drop_graph(graph_name)

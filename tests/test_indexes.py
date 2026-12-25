@@ -17,6 +17,8 @@ import pytest
 
 from cognee_age_adapter.constants import EDGE_LABEL, METADATA_LABEL, NODE_LABEL
 
+import conftest
+
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
 # The labels of the adapter and the two base tables of AGE.
@@ -43,7 +45,8 @@ GROUP BY t.tablename
 
 
 async def test_every_label_table_has_a_btree_index_on_id(adapter):
-    rows = await adapter._sql(TABLES_WITH_ID_INDEX, (adapter._graph_name,))
+    with conftest.connect() as conn:
+        rows = conn.execute(TABLES_WITH_ID_INDEX, (adapter._graph_name,)).fetchall()
     tables = {name: indexed for name, indexed in rows}
 
     # An empty result passes the check below, so the table set comes first.
