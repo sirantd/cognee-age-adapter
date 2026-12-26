@@ -15,14 +15,9 @@ from __future__ import annotations
 
 import pytest
 
-from cognee_age_adapter.constants import EDGE_LABEL, METADATA_LABEL, NODE_LABEL
-
 import conftest
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
-
-# The labels of the adapter and the two base tables of AGE.
-EXPECTED_TABLES = {NODE_LABEL, EDGE_LABEL, METADATA_LABEL, "_ag_label_vertex", "_ag_label_edge"}
 
 # The conditions of find_usable_btree_index_for_attr: a valid btree index with
 # no predicate. The executor needs only ``id`` as the first column; the test
@@ -50,6 +45,6 @@ async def test_every_label_table_has_a_btree_index_on_id(adapter):
     tables = {name: indexed for name, indexed in rows}
 
     # An empty result passes the check below, so the table set comes first.
-    assert EXPECTED_TABLES <= tables.keys()
+    assert tables.keys() == set(conftest.LABEL_TABLES)
     missing = sorted(name for name, indexed in tables.items() if not indexed)
     assert missing == [], f"no btree index on id: {missing}"

@@ -43,15 +43,13 @@ from cognee.infrastructure.databases.provenance import (
 from cognee.infrastructure.engine import DataPoint
 
 from cognee_age_adapter import AGEAdapter
-from cognee_age_adapter.constants import EDGE_LABEL, METADATA_LABEL, NODE_LABEL
+from cognee_age_adapter.constants import EDGE_LABEL, NODE_LABEL
 from cognee_age_adapter.statements import Purpose, Statement
 
 import conftest
 from statement_runners import cypher_parameters
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
-
-LABEL_TABLES = (NODE_LABEL, EDGE_LABEL, METADATA_LABEL, "_ag_label_vertex", "_ag_label_edge")
 
 # Methods whose job is a read or a delete of the whole graph. Asserted by name.
 WHOLE_GRAPH_READS = frozenset(
@@ -289,7 +287,7 @@ def _unindexed_label_scans(plan: str) -> list[str]:
     problems = []
     for index, line in enumerate(lines):
         match = _SCAN.search(line)
-        if not match or match.group("table") not in LABEL_TABLES:
+        if not match or match.group("table") not in conftest.LABEL_TABLES:
             continue
         details = []
         for follower in lines[index + 1 :]:
