@@ -74,6 +74,64 @@ DELIBERATELY_UNIMPLEMENTED = frozenset(
     """.split()
 )
 
+# The interface has a default that gives a correct result for each of these. The
+# adapter overrides it with a read that uses an edge index.
+OPTIONAL_OVERRIDES = frozenset({"count_relations", "get_edges_between"})
+
+# The adapter inherits these defaults. cognee 1.6.19 calls all of them. Each
+# default gives a correct result through a read that the adapter implements, but
+# it reads more than the answer needs.
+INHERITED_DEFAULTS = {
+    "get_top_degree_node_ids": (
+        "The graph view calls it for its seed nodes. The default reads get_graph_data."
+    ),
+    "iter_bounded_neighborhood": (
+        "The graph view calls it for its nodes and edges. The default reads get_neighborhood."
+    ),
+    "get_entity_type_names": (
+        "The graph view calls it for the types of entities. The default reads get_neighborhood."
+    ),
+    "get_graph_counts": "The graph summaries call it. The default reads get_graph_metrics.",
+    "get_timestamps_in_range": "The temporal retriever calls it. The default reads get_graph_data.",
+    "get_temporal_anchors": "The temporal retriever calls it. The default reads get_neighborhood.",
+}
+
+# The interface of cognee 1.6.19 does not have these names, and the adapter does
+# not define them. They stay in DELIBERATELY_UNIMPLEMENTED, because the
+# membership of that list is fixed. The census permits these names only, and only
+# in that list.
+NOT_ON_THE_INTERFACE = frozenset(
+    """
+    get_edge_frequency_weights get_node_frequency_weights
+    set_edge_frequency_weights set_node_frequency_weights
+    """.split()
+)
+
+# The public methods of the adapter that the interface does not have.
+ADAPTER_ONLY = frozenset(
+    """
+    close find_edge_source_refs_by_document find_node_source_refs_by_document
+    get_id_filtered_graph_data has_node initialize serialize_properties
+    """.split()
+)
+
+# A public method of the interface is abstract or is in exactly one of these.
+SURFACE_LISTS = {
+    "RUNTIME_REACHED": RUNTIME_REACHED,
+    "MUST_OVERRIDE_A_REAL_DEFAULT": MUST_OVERRIDE_A_REAL_DEFAULT,
+    "OPTIONAL_OVERRIDES": OPTIONAL_OVERRIDES,
+    "INHERITED_DEFAULTS": frozenset(INHERITED_DEFAULTS),
+    "DELIBERATELY_UNIMPLEMENTED": DELIBERATELY_UNIMPLEMENTED,
+}
+
+
+def _interface_methods() -> frozenset[str]:
+    return frozenset(
+        name
+        for name, _ in inspect.getmembers(GraphDBInterface, inspect.isroutine)
+        if not name.startswith("_")
+    )
+
 
 def _abstract_methods() -> frozenset[str]:
     return frozenset(
@@ -91,41 +149,85 @@ def test_adapter_is_concrete():
     )
 
 
+def _overridden_methods() -> frozenset[str]:
+    """The interface methods that the adapter must define with a compatible signature."""
+    return (
+        _abstract_methods() | RUNTIME_REACHED | MUST_OVERRIDE_A_REAL_DEFAULT | OPTIONAL_OVERRIDES
+    )
+
+
 def _target() -> frozenset[str]:
-    return _abstract_methods() | RUNTIME_REACHED | MUST_OVERRIDE_A_REAL_DEFAULT | {"has_node"}
+    return _overridden_methods() | {"has_node"}
 
 
-def test_target_surface_is_defined_on_the_adapter():
-    """The whole target is defined here, not inherited from the interface."""
-    target = _target()
+def _defined_on_the_adapter() -> frozenset[str]:
+    """The names that the adapter defines. Inherited interface names do not count."""
     own = set()
     for klass in AGEAdapter.__mro__:
         if klass is GraphDBInterface:
             break
         own |= set(vars(klass))
+    return frozenset(own)
 
-    missing = sorted(target - own)
+
+def test_each_interface_method_has_one_surface_category():
+    """A new method of the interface fails here until a person gives it a category."""
+    abstract = _abstract_methods()
+    wrong = {}
+    for name in sorted(_interface_methods()):
+        categories = [label for label, names in SURFACE_LISTS.items() if name in names]
+        if name in abstract:
+            categories.append("abstract")
+        if len(categories) != 1:
+            wrong[name] = categories
+
+    assert not wrong, f"each interface method needs exactly one category: {wrong}"
+
+
+def test_each_listed_name_is_on_the_interface():
+    known = _interface_methods()
+    permitted = {"DELIBERATELY_UNIMPLEMENTED": NOT_ON_THE_INTERFACE}
+    unknown = {
+        label: sorted(extra)
+        for label, names in SURFACE_LISTS.items()
+        if (extra := names - known - permitted.get(label, frozenset()))
+    }
+
+    assert not unknown, f"names that the interface does not have: {unknown}"
+
+
+def test_public_methods_that_are_not_on_the_interface_are_named():
+    public = {
+        name
+        for name in _defined_on_the_adapter()
+        if not name.startswith("_") and inspect.isroutine(getattr(AGEAdapter, name))
+    }
+
+    assert sorted(public - _interface_methods()) == sorted(ADAPTER_ONLY)
+
+
+def test_target_surface_is_defined_on_the_adapter():
+    """The whole target is defined here, not inherited from the interface."""
+    missing = sorted(_target() - _defined_on_the_adapter())
     assert not missing, f"target methods still inherited from the interface: {missing}"
 
 
 def test_weight_surface_is_left_inherited_on_purpose():
     """The deliberately-unimplemented methods must NOT be implemented — see the spec."""
-    own = set()
-    for klass in AGEAdapter.__mro__:
-        if klass is GraphDBInterface:
-            break
-        own |= set(vars(klass))
-
-    unexpected = sorted(DELIBERATELY_UNIMPLEMENTED & own)
+    unexpected = sorted(DELIBERATELY_UNIMPLEMENTED & _defined_on_the_adapter())
     assert not unexpected, (
         "these are reached by nothing in cognee's runtime and were deliberately "
         f"left raising; implementing them needs a spec change first: {unexpected}"
     )
 
 
-@pytest.mark.parametrize(
-    "name", sorted(_abstract_methods() | RUNTIME_REACHED | MUST_OVERRIDE_A_REAL_DEFAULT)
-)
+def test_inherited_defaults_are_not_overridden():
+    """An override must move to a list that checks its signature."""
+    overridden = sorted(INHERITED_DEFAULTS.keys() & _defined_on_the_adapter())
+    assert not overridden, f"listed as inherited, but defined on the adapter: {overridden}"
+
+
+@pytest.mark.parametrize("name", sorted(_overridden_methods()))
 def test_signature_does_not_narrow_the_interface(name):
     """Every call valid against GraphDBInterface must be valid against us.
 

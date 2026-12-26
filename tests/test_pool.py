@@ -15,12 +15,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import uuid
+from functools import partial
 
 import psycopg
 import pytest
 
-import cognee_age_adapter.adapter as adapter_module
 from cognee_age_adapter import AGEAdapter
+from cognee_age_adapter.statements import PostgresRunner
 
 import conftest
 
@@ -69,14 +70,11 @@ async def test_a_closed_adapter_works_again_on_its_next_call(adapter):
     assert await adapter.query(COUNT) == [{"count": 0}]
 
 
-async def test_an_adapter_that_starts_while_the_server_is_down_works_when_it_is_back(
-    monkeypatch,
-):
+async def test_an_adapter_that_starts_while_the_server_is_down_works_when_it_is_back():
     try:
         conftest.connect().close()
     except (psycopg.OperationalError, OSError) as exc:
         conftest.unreachable(exc)
-    monkeypatch.setattr(adapter_module, "_POOL_OPEN_TIMEOUT", 1.0)
     relay = _Relay()
     graph = f"test_{uuid.uuid4().hex[:12]}"
     port = await relay.start()
@@ -87,6 +85,7 @@ async def test_an_adapter_that_starts_while_the_server_is_down_works_when_it_is_
         graph_database_password=conftest.PASSWORD,
         postgres_database=conftest.DATABASE,
         graph_database_name=graph,
+        make_statement_runner=partial(PostgresRunner, open_timeout=1.0),
     )
     try:
         with pytest.raises(psycopg.OperationalError):

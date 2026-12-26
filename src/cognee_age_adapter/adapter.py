@@ -21,10 +21,12 @@ store layout is new, and the reasons are measurements of AGE 1.8.0 on
   is two directed reads joined by ``UNION``.
 * Unique indexes on the node id and on the edge identity
   ``(start_id, end_id, relationship_name)`` stop duplicates.
-* Every node and edge write takes a transaction-level advisory lock for each
-  node id or edge identity first, in sorted order (homelab#332, D4). AGE fails
+* Each locked write (listed in the README, "Concurrent writers") takes a
+  transaction-level advisory lock for each node id or edge identity first, in
+  sorted order (homelab#332, D4). The other writes take no lock. AGE fails
   a SET on a row that a concurrent transaction updated, so two writers of one
   node must not overlap. A write that still loses a race runs again.
+  ``locked_write`` in ``statements.py`` is the one place of these rules.
 
 Two rules come from the plans at production size (207,123 nodes, 847,841
 edges, measured 2026-11-10). The CI plan gate cannot see them; the gate of
@@ -49,33 +51,26 @@ margin.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
-import random
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import nullcontext
 from typing import (
     Any,
-    AsyncIterator,
     Awaitable,
     Callable,
     Dict,
     Iterable,
     List,
-    LiteralString,
     Optional,
     Sequence,
     Set,
     Tuple,
     Type,
     Union,
-    cast,
 )
 from uuid import UUID
 
-import psycopg
 from psycopg import errors
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
-from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
 from cognee.infrastructure.databases.graph.graph_db_interface import GraphDBInterface
 from cognee.infrastructure.databases.provenance import (
@@ -105,19 +100,25 @@ from .constants import (
     DEFAULT_PORT,
     EDGE_GIN_INDEXES,
     EDGE_LABEL,
-    LOCK_BATCH,
     METADATA_LABEL,
     METADATA_NODE_ID,
     NODE_BTREE_INDEXES,
     NODE_GIN_INDEXES,
     NODE_LABEL,
-    POOL_MAX_SIZE,
-    POOL_MIN_SIZE,
     PROVENANCE_COLUMNS,
     RELATIONSHIP_PROPERTY,
-    WRITE_ATTEMPTS,
 )
 from .cypher import AGTYPE, compose, return_columns, validate_graph_name
+from .statements import (
+    LockName,
+    PostgresRunner,
+    Purpose,
+    Run,
+    Statement,
+    StatementRunner,
+    locked_write,
+    retried_write,
+)
 
 logger = get_logger("AGEAdapter")
 
@@ -135,65 +136,11 @@ _PYTHON_WHITESPACE = "".join(chr(code) for code in range(0x3001) if chr(code).is
 # index scan; on any other property it reads the whole label.
 _INDEXED_NODE_PROPERTIES = frozenset(name for name, _ in NODE_BTREE_INDEXES)
 
-# The errors of a write that lost a race to a concurrent writer. The write is
-# idempotent, so it runs again: the second time it finds what the winner made.
-_RETRIED_ERRORS = (errors.UniqueViolation, errors.DeadlockDetected, errors.SerializationFailure)
-
-# 🚨 AGE 1.8.0 (src/backend/executor/cypher_set.c): a SET on a vertex or an edge
-# that a concurrent transaction updated waits for that commit, and then FAILS
-# with XX000 "Entity failed to be updated: 3" (TM_Updated). A native UPDATE
-# would re-check the row instead. Measured with two writers on one graph.
-_AGE_UPDATE_CONFLICT = "Entity failed to be updated"
-
-
-def _lost_a_race(exc: Exception) -> bool:
-    """True if ``exc`` is a write that lost a race and can run again."""
-    if isinstance(exc, _RETRIED_ERRORS):
-        return True
-    return isinstance(exc, errors.InternalError_) and str(exc).startswith(_AGE_UPDATE_CONFLICT)
-
-
-async def _wait_before_retry(attempt: int, exc: Exception) -> None:
-    logger.info(
-        "Write lost a race (%s), attempt %d of %d", type(exc).__name__, attempt, WRITE_ATTEMPTS
-    )
-    await asyncio.sleep(0.02 * attempt + random.uniform(0, 0.02))
-
-
-# 🚨 homelab#332 D4. Measured on production 2026-11-10: with 5 writers, 9 of
-# 80 batches failed after WRITE_ATTEMPTS, because each retry met the next
-# writer. So a node or edge write first waits for every other writer of the
-# same nodes or edges: one transaction-level advisory lock for each node id or
-# edge identity, in sorted order (two writers cannot wait on each other), in
-# the first statement. The Cypher statements after it read the rows only
-# after the other writer committed. The lock ends with the transaction.
-#
-# ⚠ The rows come out of unnest() in array order, and the locks are taken in
-# that order: a Function Scan with no other node returns its rows in order.
-_LOCK_SQL = "SELECT pg_catalog.pg_advisory_xact_lock(key) FROM unnest(%s::bigint[]) AS key"
-
-
-def _lock_key(graph: str, kind: str, *parts: str) -> int:
-    """A stable 64-bit advisory lock key for one node or one edge of one graph.
-
-    Not ``hash()``: Python salts it for each process, and the key must be equal
-    in every writer. A collision of two keys only makes two writers wait.
-    """
-    text = "\x00".join((graph, kind, *parts)).encode()
-    return int.from_bytes(hashlib.blake2b(text, digest_size=8).digest(), "big", signed=True)
-
 
 def _slices(items: Sequence[Any], size: int) -> List[Sequence[Any]]:
     """``items`` in slices of at most ``size``, in their order."""
     return [items[start : start + size] for start in range(0, len(items), size)]
 
-
-def _in_lock_batches(items: Sequence[Any]) -> List[Sequence[Any]]:
-    return _slices(items, LOCK_BATCH)
-
-
-# How long the first connection may take before initialize() reports the cause.
-_POOL_OPEN_TIMEOUT = 15.0
 
 N = NODE_LABEL
 E = EDGE_LABEL
@@ -368,12 +315,12 @@ class _Session:
     A call runs one Cypher statement: ``(query, params) -> rows``.
     """
 
-    def __init__(self, adapter: "AGEAdapter", cursor: psycopg.AsyncCursor):
+    def __init__(self, adapter: "AGEAdapter", run: Run):
         self._adapter = adapter
-        self._cursor = cursor
+        self._run = run
 
     async def __call__(self, query: str, params: Optional[dict] = None) -> List[Dict[str, Any]]:
-        return await self._adapter._cypher(self._cursor, query, params)
+        return await self._adapter._cypher(self._run, query, params)
 
     async def edge_ids(self, rows: Sequence[dict]) -> List[Optional[int]]:
         """The graphid of the edge of each row (``s``, ``t``, ``rel``), or None."""
@@ -381,8 +328,8 @@ class _Session:
             return []
         # NUL is scrubbed as _cypher scrubs it, so a key finds what a write stored.
         columns = [[scrub_nul(str(row[key])) for row in rows] for key in ("s", "t", "rel")]
-        await self._adapter._execute(self._cursor, self._adapter._edge_id_sql, columns)
-        found = {position: gid for position, gid in await self._cursor.fetchall()}
+        gids = await self._run(Statement(Purpose.EDGE_IDS, self._adapter._edge_id_sql, columns))
+        found = {position: gid for position, gid in gids}
         return [
             int(gid) if (gid := found.get(position)) is not None else None
             for position in range(1, len(rows) + 1)
@@ -609,6 +556,8 @@ class AGEAdapter(GraphDBInterface):
         host: Optional[str] = None,
         port: Union[int, str, None] = None,
         postgres_database: Optional[str] = None,
+        *,
+        make_statement_runner: Callable[[str, str], StatementRunner] = PostgresRunner,
     ):
         """Prepare a connection pool to PostgreSQL and select the AGE graph.
 
@@ -631,6 +580,9 @@ class AGEAdapter(GraphDBInterface):
           name, ``cognee_graph``, for the database and for the graph.
         * ``graph_database_key`` has no PostgreSQL meaning. cognee passes it
           always, so it is accepted, and a value that is set is warned about.
+        * ``make_statement_runner`` makes the ``statement_runner`` of this
+          adapter from the connection string and the pool name. cognee never
+          passes it; a test passes its own runner (``statements.py``).
 
         📌 The port is **not** changed from cognee's unset sentinel (``123``). A
         missing ``GRAPH_DATABASE_PORT`` is then a refused connection on port 123,
@@ -683,10 +635,10 @@ class AGEAdapter(GraphDBInterface):
         # exist`). A client setting here would hide a role that lacks it.
         settings["application_name"] = "cognee-age-adapter"
 
-        self._conninfo = make_conninfo(url, **settings)
-        self._pool = self._new_pool()
-        self._pool_lock = asyncio.Lock()
-        self._pool_open = False
+        # Every statement of this adapter goes through this one object.
+        self.statement_runner = make_statement_runner(
+            make_conninfo(url, **settings), f"cognee-age-{self._graph_name}"
+        )
         # Serializes the read-modify-write of the explicit attach/remove
         # source-ref calls, and the folded writes that race them.
         self._source_ref_change_lock = asyncio.Lock()
@@ -694,62 +646,11 @@ class AGEAdapter(GraphDBInterface):
         self._initialized = False
 
     # ------------------------------------------------------------------
-    # Connection and statements
+    # Statements
     # ------------------------------------------------------------------
 
-    def _new_pool(self) -> AsyncConnectionPool:
-        """Make a pool that is not open yet.
-
-        🚨 psycopg_pool cannot open a pool again after a close. Each close puts
-        a new pool in its place, or every later call fails with ``PoolClosed``.
-        """
-        return AsyncConnectionPool(
-            self._conninfo,
-            min_size=POOL_MIN_SIZE,
-            max_size=POOL_MAX_SIZE,
-            open=False,
-            kwargs={"autocommit": True},
-            # The shared PostgreSQL app restarts for its own maintenance. A
-            # connection from before a restart is replaced, not handed out dead.
-            check=AsyncConnectionPool.check_connection,
-            name=f"cognee-age-{self._graph_name}",
-        )
-
-    async def _open_pool(self) -> None:
-        if self._pool_open:
-            return
-        async with self._pool_lock:
-            if self._pool_open:
-                return
-            try:
-                await self._pool.open(wait=True, timeout=_POOL_OPEN_TIMEOUT)
-            except PoolTimeout:
-                # The server can be down for a restart. The new pool lets the
-                # next call try again. 🚨 Replace it before the probe below,
-                # because the probe raises.
-                await self._pool.close()
-                self._pool = self._new_pool()
-                # The pool only says "initialization incomplete". One direct
-                # connection raises the real cause: a wrong host, password or
-                # database, or a role without the AGE preload.
-                async with await psycopg.AsyncConnection.connect(self._conninfo):
-                    pass
-                raise
-            self._pool_open = True
-
-    async def _execute(self, cursor: psycopg.AsyncCursor, sql: str, args: Any) -> None:
-        """The one place that sends SQL. The plan tests record what passes here.
-
-        The SQL is composed, not literal: ``compose()`` validates the graph name
-        and keeps the Cypher text inside its dollar quotes, and every value is
-        a bound parameter. The cast says so to the type checker.
-        """
-        await cursor.execute(cast(LiteralString, sql), args)
-
-    async def _cypher(
-        self, cursor: psycopg.AsyncCursor, query: str, params: Optional[dict]
-    ) -> List[Dict[str, Any]]:
-        """Run one Cypher query on ``cursor``; rows as dicts keyed by column name.
+    async def _cypher(self, run: Run, query: str, params: Optional[dict]) -> List[Dict[str, Any]]:
+        """Send one Cypher query with ``run``; rows as dicts keyed by column name.
 
         🚨 **NUL is scrubbed here**, at the one boundary. PostgreSQL text cannot
         hold it, and it can arrive on paths that never build a property map: a
@@ -762,85 +663,68 @@ class AGEAdapter(GraphDBInterface):
         if scrubbed is not given:  # scrub_nul returns its input untouched otherwise
             logger.warning("Stripped NUL byte(s) from query parameters before sending")
         columns = return_columns(query)
-        await self._execute(
-            cursor,
-            compose(self._graph_name, query, columns),
-            (json.dumps(scrubbed, default=str),),
+        rows = await run(
+            Statement(
+                Purpose.CYPHER,
+                compose(self._graph_name, query, columns),
+                (json.dumps(scrubbed, default=str),),
+            )
         )
         if not columns:
             return []
-        return [
-            {name: agtype.parse(value) for name, value in zip(columns, row)}
-            for row in await cursor.fetchall()
-        ]
-
-    @asynccontextmanager
-    async def _session(self, lock_keys: Iterable[int] = ()) -> AsyncIterator[_Session]:
-        """One transaction; yields the runner of its statements.
-
-        With ``lock_keys``, the first statement takes their advisory locks, in
-        sorted order (see ``_LOCK_SQL``). The transaction commits when the block
-        ends, and that also releases the locks.
-        """
-        await self._open_pool()
-        async with self._pool.connection() as conn:
-            async with conn.transaction():
-                async with conn.cursor() as cursor:
-                    keys = sorted(set(lock_keys))
-                    if keys:
-                        await self._execute(cursor, _LOCK_SQL, (keys,))
-                    yield _Session(self, cursor)
+        return [{name: agtype.parse(value) for name, value in zip(columns, row)} for row in rows]
 
     async def _in_transaction(
-        self,
-        work: Callable[[_Session], Awaitable[Any]],
-        retry: bool = False,
-        lock_keys: Iterable[int] = (),
+        self, work: Callable[[_Session], Awaitable[Any]], retry: bool = False
     ) -> Any:
-        """Run ``work`` in one transaction; its result.
+        """Run ``work`` in one transaction with no advisory lock; its result.
 
-        With ``retry``, a transaction that lost a race (see ``_lost_a_race``)
-        runs again, up to WRITE_ATTEMPTS times. Only idempotent writes ask for it.
-        ``lock_keys`` are taken first, as in ``_session``.
+        With ``retry``, a transaction that lost a race runs again
+        (``retried_write``). Only idempotent writes ask for it.
         """
-        keys = list(lock_keys)
-        attempt = 0
-        while True:
-            attempt += 1
-            try:
-                async with self._session(keys) as run:
-                    return await work(run)
-            except psycopg.Error as exc:
-                if not retry or attempt >= WRITE_ATTEMPTS or not _lost_a_race(exc):
-                    raise
-                await _wait_before_retry(attempt, exc)
+
+        async def in_session(run: Run) -> Any:
+            return await work(_Session(self, run))
+
+        if retry:
+            return await retried_write(self.statement_runner, in_session)
+        async with self.statement_runner.transaction() as run:
+            return await in_session(run)
 
     async def _transaction(
-        self,
-        statements: List[Tuple[str, Optional[dict]]],
-        retry: bool = False,
-        lock_keys: Iterable[int] = (),
+        self, statements: List[Tuple[str, Optional[dict]]], retry: bool = False
     ) -> List[List[Dict[str, Any]]]:
         """Run ``statements`` in one transaction; the rows of each (see ``_in_transaction``)."""
 
-        async def work(run: _Session) -> List[List[Dict[str, Any]]]:
-            return [await run(query, params) for query, params in statements]
+        async def work(session: _Session) -> List[List[Dict[str, Any]]]:
+            return [await session(query, params) for query, params in statements]
 
-        return await self._in_transaction(work, retry=retry, lock_keys=lock_keys)
+        return await self._in_transaction(work, retry=retry)
 
-    def _node_lock_keys(self, node_ids: Iterable[str]) -> List[int]:
-        return [_lock_key(self._graph_name, "node", str(node_id)) for node_id in node_ids]
+    async def _locked_write(
+        self,
+        items: Sequence[Any],
+        lock_name: Callable[[Any], LockName],
+        work: Callable[[_Session, List[Any]], Awaitable[Any]],
+    ) -> List[Any]:
+        """``locked_write`` of ``items``, with a ``_Session`` for ``work``."""
 
-    def _edge_lock_keys(self, edges: Iterable[Tuple[str, str, str]]) -> List[int]:
-        """Keys of edge identities ``(source, target, relationship name)``.
+        async def in_session(run: Run, part: List[Any]) -> Any:
+            return await work(_Session(self, run), part)
 
-        The identity, not the two end nodes: every edge of a NodeSet ends at the
-        one NodeSet node, so a lock on the ends would make every writer of a set
-        wait for every other.
+        return await locked_write(self.statement_runner, items, lock_name, in_session)
+
+    def _node_lock_name(self, node_id: Any) -> LockName:
+        return (self._graph_name, "node", str(node_id))
+
+    def _edge_lock_name(self, edge: EdgeIdentity) -> LockName:
+        """The lock name of an edge: its identity, not its two end nodes.
+
+        Every edge of a NodeSet ends at the one NodeSet node, so a lock on the
+        ends would make every writer of a set wait for every other.
         """
-        return [
-            _lock_key(self._graph_name, "edge", str(s), str(t), str(rel)) for s, t, rel in edges
-        ]
+        row = self._edge_identity_row(edge)
+        return (self._graph_name, "edge", str(row["s"]), str(row["t"]), str(row["rel"]))
 
     async def _write(self, query: str, params: Optional[dict] = None) -> List[Dict[str, Any]]:
         """Run one idempotent write, again if it loses a race to another writer."""
@@ -857,24 +741,13 @@ class AGEAdapter(GraphDBInterface):
         """
         return (await self._transaction([(query, params)]))[0]
 
-    async def _sql(self, sql: str, args: Any = None) -> List[Tuple[Any, ...]]:
-        """Run one SQL statement outside Cypher (graph and index management)."""
-        await self._open_pool()
-        async with self._pool.connection() as conn:
-            async with conn.cursor() as cursor:
-                await self._execute(cursor, sql, args)
-                return await cursor.fetchall() if cursor.description else []
-
     async def close(self) -> None:
         """Close the pool. The next call opens a new pool.
 
         The contract fixture calls this after every case. ``initialize()`` does
         not run again: the graph, its labels and its indexes stay on the server.
         """
-        async with self._pool_lock:
-            await self._pool.close()
-            self._pool = self._new_pool()
-            self._pool_open = False
+        await self.statement_runner.close()
 
     async def initialize(self) -> None:
         """Create the graph, its three labels and every index, if absent.
@@ -904,8 +777,8 @@ class AGEAdapter(GraphDBInterface):
             "SELECT ag_catalog.create_vlabel(%s, %s)", (graph, METADATA_LABEL)
         )
         await self._create_if_absent("SELECT ag_catalog.create_elabel(%s, %s)", (graph, E))
-        for statement in self._index_statements():
-            await self._sql(statement)
+        for sql in self._index_statements():
+            await self.statement_runner.run(Statement(Purpose.SCHEMA, sql))
         self._initialized = True
 
     async def _create_if_absent(self, sql: str, args: Tuple[str, ...]) -> None:
@@ -916,7 +789,7 @@ class AGEAdapter(GraphDBInterface):
         and the text ``... already exists``.
         """
         try:
-            await self._sql(sql, args)
+            await self.statement_runner.run(Statement(Purpose.SCHEMA, sql, args))
         except errors.InvalidSchemaName as exc:
             if "already exists" not in str(exc):
                 raise
@@ -1079,8 +952,8 @@ class AGEAdapter(GraphDBInterface):
 
         Three statements in ONE transaction, so no reader sees a half-written node:
 
-        1. Lock each node id (``_LOCK_SQL``), so that a concurrent writer of the
-           same nodes commits first.
+        1. Lock each node id (``locked_write``), so that a concurrent writer of
+           the same nodes commits first.
         2. Create a bare ``{id}`` vertex for each id that is absent.
         3. Update every node of the batch through the unique ``id`` index:
            ``SET n += properties``, the union of ``belongs_to_set``, and the
@@ -1091,7 +964,7 @@ class AGEAdapter(GraphDBInterface):
         more than LOCK_BATCH nodes is written in transactions of LOCK_BATCH
         nodes, in id order, so that one write cannot fill the lock table. A
         write that still loses a race (a unique violation, or AGE's
-        ``Entity failed to be updated``) runs again (``retry``).
+        ``Entity failed to be updated``) runs again.
         """
         fold_clause = ""
         provenance_params: Dict[str, Any] = {}
@@ -1142,6 +1015,10 @@ class AGEAdapter(GraphDBInterface):
             RETURN n.id AS node_id
         """
 
+        async def create_and_update(session: _Session, part: List[Dict[str, Any]]) -> None:
+            await session(create_missing, {"ids": [entry["node_id"] for entry in part]})
+            await session(update, {"nodes": part, **provenance_params})
+
         # 🚨 **A folded write takes the attach/remove lock.** The fold stamps the
         # owner key inside the update, which is atomic on its own, but
         # ``attach_*_source_refs`` / ``remove_*_source_refs`` are a read-then-write
@@ -1152,16 +1029,9 @@ class AGEAdapter(GraphDBInterface):
         # case ``test_concurrent_folded_writes_and_attaches_keep_every_owner``.
         fold_lock = self._source_ref_change_lock if source_ref_key is not None else nullcontext()
         async with fold_lock:
-            for part in _in_lock_batches(batch):
-                ids = [entry["node_id"] for entry in part]
-                await self._transaction(
-                    [
-                        (create_missing, {"ids": ids}),
-                        (update, {"nodes": list(part), **provenance_params}),
-                    ],
-                    retry=True,
-                    lock_keys=self._node_lock_keys(ids),
-                )
+            await self._locked_write(
+                batch, lambda entry: self._node_lock_name(entry["node_id"]), create_and_update
+            )
 
     async def delete_node(self, node_id: str) -> None:
         """Delete one node and its relationships."""
@@ -1249,12 +1119,11 @@ class AGEAdapter(GraphDBInterface):
             MATCH (n:{N}) WHERE n.id = row.node_id
             SET n.chunk_index = row.chunk_index, n.updated_at = timestamp()
         """
-        for part in _in_lock_batches(rows):
-            await self._transaction(
-                [(move, {"rows": list(part)})],
-                retry=True,
-                lock_keys=self._node_lock_keys(row["node_id"] for row in part),
-            )
+        await self._locked_write(
+            rows,
+            lambda row: self._node_lock_name(row["node_id"]),
+            lambda session, part: session(move, {"rows": part}),
+        )
 
     async def get_node(self, node_id: str) -> Optional[NodeData]:
         """Retrieve one node's properties, or None."""
@@ -1394,12 +1263,11 @@ class AGEAdapter(GraphDBInterface):
         # Same lock as ``add_nodes``, for the same race with the edge attach/remove.
         fold_lock = self._source_ref_change_lock if source_ref_key is not None else nullcontext()
         async with fold_lock:
-            for part in _in_lock_batches(batch):
-                await self._transaction(
-                    [(query, {"edges": list(part), **provenance_params})],
-                    retry=True,
-                    lock_keys=self._edge_lock_keys((e["s"], e["t"], e["rel"]) for e in part),
-                )
+            await self._locked_write(
+                batch,
+                lambda edge: self._edge_lock_name(EdgeIdentity(edge["s"], edge["t"], edge["rel"])),
+                lambda session, part: session(query, {"edges": part, **provenance_params}),
+            )
 
     async def has_edge(self, source_id: str, target_id: str, relationship_name: str) -> bool:
         """Return True when this exact edge exists."""
@@ -1418,7 +1286,7 @@ class AGEAdapter(GraphDBInterface):
             )
             for edge in edges
         ]
-        ids = await self._in_transaction(lambda run: run.edge_ids(rows))
+        ids = await self._in_transaction(lambda session: session.edge_ids(rows))
         return [edge for edge, gid in zip(edges, ids) if gid is not None]
 
     async def get_edges(self, node_id: str) -> List[EdgeData]:
@@ -1451,7 +1319,9 @@ class AGEAdapter(GraphDBInterface):
         ids = _dedupe(str(node_id) for node_id in node_ids)
         if not ids:
             return {}
-        rows = await self._sql(self._count_relations_sql, (ids, at_most, at_most))
+        rows = await self.statement_runner.run(
+            Statement(Purpose.COUNT_RELATIONS, self._count_relations_sql, (ids, at_most, at_most))
+        )
         counts = {node_id: min(int(count), at_most) for node_id, count in rows}
         return {node_id: counts.get(node_id, 0) for node_id in ids}
 
@@ -1470,7 +1340,9 @@ class AGEAdapter(GraphDBInterface):
         second = _dedupe(str(node_id) for node_id in other_ids)
         if not first or not second:
             return [], []
-        gids = await self._sql(self._edges_between_sql, (first, second))
+        gids = await self.statement_runner.run(
+            Statement(Purpose.EDGES_BETWEEN, self._edges_between_sql, (first, second))
+        )
         if not gids:
             return [], []
         edge_rows = await self.query(
@@ -1518,10 +1390,10 @@ class AGEAdapter(GraphDBInterface):
         return []
 
     async def _read_node_provenance(
-        self, node_ids: List[str], run: _Session
+        self, node_ids: List[str], session: _Session
     ) -> Dict[str, Tuple[List[str], List[str]]]:
         """Return ``{node_id: (source_ref_keys, source_run_refs)}`` for existing nodes."""
-        rows = await run(
+        rows = await session(
             f"""
             UNWIND $ids AS wanted
             MATCH (n:{N}) WHERE n.id = wanted
@@ -1533,10 +1405,10 @@ class AGEAdapter(GraphDBInterface):
         )
         return {row["id"]: (_prov_list(row["keys"]), _prov_list(row["run_refs"])) for row in rows}
 
-    async def _write_node_provenance(self, batch: List[dict], run: _Session) -> None:
+    async def _write_node_provenance(self, batch: List[dict], session: _Session) -> None:
         if not batch:
             return
-        await run(
+        await session(
             f"""
             UNWIND $batch AS row
             MATCH (n:{N}) WHERE n.id = row.id
@@ -1549,10 +1421,10 @@ class AGEAdapter(GraphDBInterface):
         )
 
     async def _read_edge_provenance(
-        self, edges: List[EdgeIdentity], run: _Session
+        self, edges: List[EdgeIdentity], session: _Session
     ) -> Dict[EdgeIdentity, Tuple[List[str], List[str]]]:
         """Return ``{edge: (source_ref_keys, source_run_refs)}`` for existing edges."""
-        rows = await run.on_edges(
+        rows = await session.on_edges(
             [self._edge_identity_row(edge) for edge in edges],
             f"""
             RETURN a.id AS s, b.id AS t, r.{REL} AS rel,
@@ -1567,10 +1439,10 @@ class AGEAdapter(GraphDBInterface):
             for row in rows
         }
 
-    async def _write_edge_provenance(self, batch: List[dict], run: _Session) -> None:
+    async def _write_edge_provenance(self, batch: List[dict], session: _Session) -> None:
         if not batch:
             return
-        await run.on_edges(
+        await session.on_edges(
             sorted(batch, key=lambda row: (row["s"], row["t"], row["rel"])),
             """
             SET r.source_ref_keys = e.refs,
@@ -1587,13 +1459,13 @@ class AGEAdapter(GraphDBInterface):
         write_provenance,
         identity_row,
         transition,
-        lock_keys,
+        lock_name,
     ) -> None:
         """Read each artifact's provenance, apply a pure transition, write it back.
 
         Shared by attach/remove for both nodes and edges. The read and the
         write run in ONE transaction, after the advisory locks of the artifacts
-        (``lock_keys``). So a writer in another process, which takes the same
+        (``lock_name``). So a writer in another process, which takes the same
         locks, cannot commit between the read and the write, and the
         transition always sees the current values. cognify calls this path
         for every chunk-scoped owner (``add_data_points``).
@@ -1605,37 +1477,25 @@ class AGEAdapter(GraphDBInterface):
         """
         if not artifacts:
             return
+
+        async def change(session: _Session, part: List[Any]) -> None:
+            current = await read_provenance(part, session)
+            batch = []
+            for identity, (keys, run_refs) in current.items():
+                columns = transition(keys, run_refs)
+                batch.append(
+                    {
+                        **identity_row(identity),
+                        "refs": columns.source_ref_keys,
+                        "datasets": columns.source_dataset_ids,
+                        "runs": columns.source_run_ids,
+                        "run_refs": columns.source_run_refs,
+                    }
+                )
+            await write_provenance(batch, session)
+
         async with self._source_ref_change_lock:
-            for part in _in_lock_batches(_dedupe(artifacts)):
-                for attempt in range(1, WRITE_ATTEMPTS + 1):
-                    try:
-                        async with self._session(lock_keys(part)) as run:
-                            current = await read_provenance(list(part), run)
-                            batch = []
-                            for identity, (keys, run_refs) in current.items():
-                                columns = transition(keys, run_refs)
-                                batch.append(
-                                    {
-                                        **identity_row(identity),
-                                        "refs": columns.source_ref_keys,
-                                        "datasets": columns.source_dataset_ids,
-                                        "runs": columns.source_run_ids,
-                                        "run_refs": columns.source_run_refs,
-                                    }
-                                )
-                            await write_provenance(batch, run)
-                        break
-                    except psycopg.Error as exc:
-                        if attempt >= WRITE_ATTEMPTS or not _lost_a_race(exc):
-                            raise
-                        await _wait_before_retry(attempt, exc)
-
-    def _node_artifact_lock_keys(self, node_ids: Sequence[Any]) -> List[int]:
-        return self._node_lock_keys(str(node_id) for node_id in node_ids)
-
-    def _edge_artifact_lock_keys(self, edges: Sequence[EdgeIdentity]) -> List[int]:
-        rows = (self._edge_identity_row(edge) for edge in edges)
-        return self._edge_lock_keys((row["s"], row["t"], row["rel"]) for row in rows)
+            await self._locked_write(_dedupe(artifacts), lock_name, change)
 
     async def attach_node_source_refs(
         self,
@@ -1654,7 +1514,7 @@ class AGEAdapter(GraphDBInterface):
             lambda keys, run_refs: provenance_after_attach(
                 keys, run_refs, add_keys, pipeline_run_id
             ),
-            self._node_artifact_lock_keys,
+            self._node_lock_name,
         )
 
     async def attach_edge_source_refs(
@@ -1674,7 +1534,7 @@ class AGEAdapter(GraphDBInterface):
             lambda keys, run_refs: provenance_after_attach(
                 keys, run_refs, add_keys, pipeline_run_id
             ),
-            self._edge_artifact_lock_keys,
+            self._edge_lock_name,
         )
 
     async def remove_node_source_refs(
@@ -1691,7 +1551,7 @@ class AGEAdapter(GraphDBInterface):
             self._write_node_provenance,
             self._node_identity_row,
             lambda keys, run_refs: provenance_after_remove(keys, run_refs, remove_keys),
-            self._node_artifact_lock_keys,
+            self._node_lock_name,
         )
 
     async def remove_edge_source_refs(
@@ -1708,7 +1568,7 @@ class AGEAdapter(GraphDBInterface):
             self._write_edge_provenance,
             self._edge_identity_row,
             lambda keys, run_refs: provenance_after_remove(keys, run_refs, remove_keys),
-            self._edge_artifact_lock_keys,
+            self._edge_lock_name,
         )
 
     async def delete_edge_triples(self, edges: list[EdgeIdentity]) -> None:
@@ -1717,7 +1577,9 @@ class AGEAdapter(GraphDBInterface):
             return
         rows = [self._edge_identity_row(edge) for edge in edges]
         # DELETE r, never DETACH DELETE: the endpoints are other datasets' nodes.
-        await self._in_transaction(lambda run: run.on_edges(rows, "DELETE r"), retry=True)
+        await self._in_transaction(
+            lambda session: session.on_edges(rows, "DELETE r"), retry=True
+        )
 
     async def get_node_delete_data(self, node_ids: list[str]) -> dict[str, NodeDeleteData]:
         if not node_ids:
@@ -1762,7 +1624,7 @@ class AGEAdapter(GraphDBInterface):
                    coalesce(r.source_run_ids, []) AS sri,
                    coalesce(r.source_run_refs, []) AS srr
             """
-        rows = await self._in_transaction(lambda run: run.on_edges(wanted, tail))
+        rows = await self._in_transaction(lambda session: session.on_edges(wanted, tail))
         # Lazy import: this helper lives in cognee's modules layer, whose package
         # __init__ reaches the graph engine. At delete time the cycle is closed.
         from cognee.modules.graph.utils.prepare_edges_for_storage import get_edge_retrieval_text
@@ -1914,7 +1776,7 @@ class AGEAdapter(GraphDBInterface):
         actual) and read every edge of the dataset: 138 s for a document of 22
         nodes. The dataset is checked after the anchor, by ``$dataset_id IN``
         (which no index serves) and exactly by ``_document_refs``. The anchors
-        go in slices of LOCK_BATCH, so one statement of a large document stays
+        go in slices of ANCHOR_BATCH, so one statement of a large document stays
         short.
         """
         if not data_id:
@@ -2005,16 +1867,19 @@ class AGEAdapter(GraphDBInterface):
         # As upstream's Postgres adapter: the narrowing is exact only in UTF8, and it
         # is worth it only while more edges remain than texts are asked. After a
         # dataset delete the texts can outnumber the edges left; then read them all.
-        is_utf8, remaining = (
-            await self._sql(self._edge_texts_probe_sql, {"asked": len(wanted)})
-        )[0]
+        probe = Statement(
+            Purpose.EDGE_TEXTS_PROBE, self._edge_texts_probe_sql, {"asked": len(wanted)}
+        )
+        is_utf8, remaining = (await self.statement_runner.run(probe))[0]
         if is_utf8 and remaining == len(wanted):
-            rows = await self._sql(
+            read = Statement(
+                Purpose.EDGE_TEXTS,
                 self._edge_texts_sql,
                 {"whitespace": _PYTHON_WHITESPACE, "edge_texts": sorted(wanted)},
             )
         else:
-            rows = await self._sql(self._edge_texts_all_sql)
+            read = Statement(Purpose.EDGE_TEXTS_ALL, self._edge_texts_all_sql)
+        rows = await self.statement_runner.run(read)
         in_use: set[str] = set()
         for edge_text, relationship_name in rows:
             text = get_edge_retrieval_text(agtype.parse(edge_text), agtype.parse(relationship_name))
@@ -2199,15 +2064,14 @@ class AGEAdapter(GraphDBInterface):
             RETURN n.id AS node_id
         """
 
-        # The node locks of add_nodes, for the reason in ``_LOCK_SQL``.
+        # The same node locks as ``add_nodes``, for the same race.
         for query, group in ((set_with_epoch, with_epoch), (set_without_epoch, without_epoch)):
-            for part in _in_lock_batches(group):
-                [rows] = await self._transaction(
-                    [(query, {"items": list(part)})],
-                    retry=True,
-                    lock_keys=self._node_lock_keys(item["node_id"] for item in part),
-                )
-                updated |= {row["node_id"] for row in rows}
+            written = await self._locked_write(
+                group,
+                lambda item: self._node_lock_name(item["node_id"]),
+                lambda session, part: session(query, {"items": part}),
+            )
+            updated |= {row["node_id"] for rows in written for row in rows}
 
         return {node_id: node_id in updated for node_id in node_ids}
 

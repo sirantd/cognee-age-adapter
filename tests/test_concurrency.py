@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import random
 from collections import Counter
+from contextlib import contextmanager
 from uuid import uuid4
 
 import pytest
@@ -24,8 +25,9 @@ import pytest
 from cognee.infrastructure.databases.provenance import EdgeIdentity, make_source_ref_key
 from cognee.infrastructure.engine import DataPoint
 
-import cognee_age_adapter.adapter as adapter_module
+import cognee_age_adapter.statements as statements_module
 from cognee_age_adapter.constants import EDGE_LABEL, LOCK_BATCH, NODE_LABEL
+from cognee_age_adapter.statements import Purpose
 
 import conftest
 
@@ -49,35 +51,62 @@ async def second_writer(adapter):
         await other.close()
 
 
-def _locks(statements) -> int:
-    return sum("pg_advisory_xact_lock" in sql for sql, _ in statements)
+# B's lock, create and update, each sent once: B waited, and it ran no retry.
+ONE_ADD_NODES = [Purpose.LOCK, Purpose.CYPHER, Purpose.CYPHER]
+
+
+# The longest wait for a hold, in seconds. A hold that never starts must fail the
+# test and not stop the run.
+HOLD_TIMEOUT = 10
+
+
+@contextmanager
+def _hold_after(adapter, nth: int, content: str, held: asyncio.Event):
+    """Keep the transaction of ``adapter`` open for 0.5 s after the ``nth``
+    Cypher statement of the block, so a second writer runs into it.
+
+    🚨 The held statement must have ``content``. So a new statement before it
+    fails the test, and does not move the hold with no sign. The assertion is at
+    the end of the block, because both writers must finish first.
+    """
+    cypher = []
+
+    async def hold(statement, send):
+        rows = await send(statement)
+        if statement.purpose is Purpose.CYPHER:
+            cypher.append(statement)
+            if len(cypher) == nth:
+                held.set()
+                await asyncio.sleep(0.5)
+        return rows
+
+    with conftest.observed_by(adapter, hold):
+        yield
+    assert len(cypher) >= nth, f"{len(cypher)} Cypher statements, and no number {nth} to hold"
+    assert content in cypher[nth - 1].text, f"held another statement:\n{cypher[nth - 1].text}"
 
 
 async def test_a_concurrent_create_of_one_id_waits_and_is_not_retried(adapter, second_writer):
     node_id = uuid4()
     created = asyncio.Event()
-    original = adapter._execute
-
-    async def hold_after_create(cursor, sql, args):
-        await original(cursor, sql, args)
-        if "CREATE (:Node {id: wanted})" in sql and not created.is_set():
-            created.set()
-            # A's insert of node_id is now uncommitted. B's lock of the same
-            # id waits for A's commit while A sleeps.
-            await asyncio.sleep(0.5)
-
-    adapter._execute = hold_after_create
-    b_statements = conftest.record_sql(second_writer)
 
     async def writer_b():
-        await created.wait()
+        await asyncio.wait_for(created.wait(), HOLD_TIMEOUT)
         await second_writer.add_nodes([_Ent(id=node_id, name="B", summary="from B")])
 
-    # return_exceptions: both writers finish before an assertion can fail, so a
-    # failed B never leaves A's transaction open under the graph teardown.
-    results = await asyncio.gather(
-        adapter.add_nodes([_Ent(id=node_id, name="A")]), writer_b(), return_exceptions=True
-    )
+    # The first Cypher statement of add_nodes creates the absent ids. A's insert
+    # of node_id is then uncommitted, and B's lock of the same id waits for A's
+    # commit while A sleeps.
+    create = f"CREATE (:{NODE_LABEL} "
+    with (
+        _hold_after(adapter, 1, create, created),
+        conftest.recorded(second_writer) as b_statements,
+    ):
+        # return_exceptions: both writers finish before an assertion can fail, so a
+        # failed B never leaves A's transaction open under the graph teardown.
+        results = await asyncio.gather(
+            adapter.add_nodes([_Ent(id=node_id, name="A")]), writer_b(), return_exceptions=True
+        )
     assert results == [None, None], results
 
     rows = await adapter.query(
@@ -87,21 +116,7 @@ async def test_a_concurrent_create_of_one_id_waits_and_is_not_retried(adapter, s
     assert rows == [{"name": "B", "summary": "from B"}], "one node, with B's later write"
     # B waited in its lock, then ran create (which found A's node) and update
     # once. Before D4, B ran its create, lost the unique index, and ran again.
-    assert len(b_statements) == 3 and _locks(b_statements) == 1, b_statements
-
-
-def _hold_after(adapter, marker: str, held: asyncio.Event) -> None:
-    """Make ``adapter`` keep its transaction open for 0.5 s after the first
-    statement that contains ``marker``, so a second writer runs into it."""
-    original = adapter._execute
-
-    async def holding(cursor, sql, args):
-        await original(cursor, sql, args)
-        if marker in sql and not held.is_set():
-            held.set()
-            await asyncio.sleep(0.5)
-
-    adapter._execute = holding
+    assert [s.purpose for s in b_statements] == ONE_ADD_NODES, b_statements
 
 
 async def test_a_concurrent_update_of_one_node_waits_and_is_not_retried(adapter, second_writer):
@@ -112,20 +127,23 @@ async def test_a_concurrent_update_of_one_node_waits_and_is_not_retried(adapter,
     node_id = uuid4()
     await adapter.add_nodes([_Ent(id=node_id, name="start")])
     held = asyncio.Event()
-    _hold_after(adapter, "SET n += props", held)
-    b_statements = conftest.record_sql(second_writer)
 
     async def writer_b():
-        await held.wait()
+        await asyncio.wait_for(held.wait(), HOLD_TIMEOUT)
         await second_writer.add_nodes([_Ent(id=node_id, name="B")])
 
-    results = await asyncio.gather(
-        adapter.add_nodes([_Ent(id=node_id, name="A")]), writer_b(), return_exceptions=True
-    )
+    # The second Cypher statement of add_nodes updates the nodes.
+    with (
+        _hold_after(adapter, 2, "SET n += ", held),
+        conftest.recorded(second_writer) as b_statements,
+    ):
+        results = await asyncio.gather(
+            adapter.add_nodes([_Ent(id=node_id, name="A")]), writer_b(), return_exceptions=True
+        )
     assert results == [None, None], results
 
     assert (await adapter.get_node(str(node_id)))["name"] == "B"
-    assert len(b_statements) == 3 and _locks(b_statements) == 1, b_statements
+    assert [s.purpose for s in b_statements] == ONE_ADD_NODES, b_statements
 
 
 async def test_attaches_from_two_processes_keep_both_owner_keys(adapter, second_writer):
@@ -136,17 +154,18 @@ async def test_attaches_from_two_processes_keep_both_owner_keys(adapter, second_
     dataset_id = uuid4()
     key_a, key_b = (make_source_ref_key(dataset_id, uuid4()) for _ in range(2))
     held = asyncio.Event()
-    _hold_after(adapter, "SET n.source_ref_keys = row.refs", held)
 
     async def writer_b():
-        await held.wait()
+        await asyncio.wait_for(held.wait(), HOLD_TIMEOUT)
         await second_writer.attach_node_source_refs([str(node.id)], [key_b])
 
-    results = await asyncio.gather(
-        adapter.attach_node_source_refs([str(node.id)], [key_a]),
-        writer_b(),
-        return_exceptions=True,
-    )
+    # The second Cypher statement of an attach writes the provenance.
+    with _hold_after(adapter, 2, "SET n.source_ref_keys = ", held):
+        results = await asyncio.gather(
+            adapter.attach_node_source_refs([str(node.id)], [key_a]),
+            writer_b(),
+            return_exceptions=True,
+        )
     assert results == [None, None], results
 
     snapshot = (await adapter.get_node_delete_data([str(node.id)]))[str(node.id)]
@@ -194,13 +213,13 @@ async def test_many_cognify_shaped_writers_neither_fail_nor_retry(adapter, monke
     shared nodes and edges. With the locks, no write waits for a retry, and
     every owner key stays."""
     retries: Counter = Counter()
-    original = adapter_module._wait_before_retry
+    original = statements_module._wait_before_retry
 
     async def counting(attempt, exc):
         retries[type(exc).__name__] += 1
         await original(attempt, exc)
 
-    monkeypatch.setattr(adapter_module, "_wait_before_retry", counting)
+    monkeypatch.setattr(statements_module, "_wait_before_retry", counting)
 
     dataset_id = uuid4()
     shared = sorted(str(uuid4()) for _ in range(RING))
@@ -280,22 +299,21 @@ async def test_concurrent_large_batches_do_not_fill_the_lock_table(adapter):
     writers of 4,000 nodes at once, each in one transaction, would hold
     20,000. So a write locks at most LOCK_BATCH nodes in one transaction."""
     others = [conftest.new_adapter(adapter._graph_name) for _ in range(LARGE_WRITERS - 1)]
-    sent = conftest.record_sql(adapter)
     try:
         batches = [
             [_Ent(id=uuid4(), name=f"{w} {i}") for i in range(LARGE_BATCH)]
             for w in range(LARGE_WRITERS)
         ]
-        results = await asyncio.gather(
-            *(writer.add_nodes(batch) for writer, batch in zip([adapter, *others], batches)),
-            return_exceptions=True,
-        )
+        with conftest.recorded(adapter) as sent:
+            results = await asyncio.gather(
+                *(writer.add_nodes(batch) for writer, batch in zip([adapter, *others], batches)),
+                return_exceptions=True,
+            )
     finally:
-        del adapter._execute
         for other in others:
             await other.close()
     assert results == [None] * LARGE_WRITERS, results
-    locked = [len(args[0]) for sql, args in sent if "pg_advisory_xact_lock" in sql]
+    locked = [len(s.args[0]) for s in sent if s.purpose is Purpose.LOCK]
     assert locked and max(locked) <= LOCK_BATCH, locked
 
     rows = await adapter.query(f"MATCH (n:{NODE_LABEL}) RETURN count(n) AS nodes")

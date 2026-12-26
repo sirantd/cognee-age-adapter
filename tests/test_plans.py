@@ -3,9 +3,10 @@
 homelab#332 (story 24): a missing index must fail the build, not the 03:00
 drain. A test of "the index exists" is not enough, because the plan is what
 silently changes. So this file runs a workload that calls EVERY public method,
-records every statement at the one place the adapter sends SQL (``_execute``),
-and asks PostgreSQL for the plan of exactly that statement with its real
-parameters.
+records every statement at the statement runner (``statements.py``), and asks
+PostgreSQL for the plan of exactly that statement with its real parameters. The
+``Purpose`` of a statement tells if it is a data statement. A new purpose is
+one until ``Purpose.is_data`` excludes it.
 
 The rules for a plan, on small test data:
 
@@ -28,7 +29,6 @@ plans are not checked.
 from __future__ import annotations
 
 import inspect
-import json
 import re
 from uuid import uuid4
 
@@ -43,13 +43,13 @@ from cognee.infrastructure.databases.provenance import (
 from cognee.infrastructure.engine import DataPoint
 
 from cognee_age_adapter import AGEAdapter
-from cognee_age_adapter.constants import EDGE_LABEL, METADATA_LABEL, NODE_LABEL
+from cognee_age_adapter.constants import EDGE_LABEL, NODE_LABEL
+from cognee_age_adapter.statements import Purpose, Statement
 
 import conftest
+from statement_runners import cypher_parameters
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
-
-LABEL_TABLES = (NODE_LABEL, EDGE_LABEL, METADATA_LABEL, "_ag_label_vertex", "_ag_label_edge")
 
 # Methods whose job is a read or a delete of the whole graph. Asserted by name.
 WHOLE_GRAPH_READS = frozenset(
@@ -260,21 +260,19 @@ async def seeded(adapter):
     }
 
 
-async def _record(adapter, call):
-    """Run a real adapter call; return every (sql, args) it sent."""
-    sent = conftest.record_sql(adapter)
-    try:
+async def _record(adapter, call) -> list[Statement]:
+    """Run a real adapter call; return every statement it sent."""
+    with conftest.recorded(adapter) as sent:
         await call(adapter)
-    finally:
-        del adapter._execute
     return sent
 
 
-def _plan(sql: str, args) -> str:
+def _plan(statement: Statement) -> str:
     with conftest.connect() as conn:
         for knob in ("enable_seqscan", "enable_hashjoin", "enable_mergejoin"):
             conn.execute(f"SET {knob} = off")
-        return "\n".join(row[0] for row in conn.execute("EXPLAIN " + sql, args).fetchall())
+        rows = conn.execute("EXPLAIN " + statement.text, statement.args).fetchall()
+        return "\n".join(row[0] for row in rows)
 
 
 _SCAN = re.compile(
@@ -289,7 +287,7 @@ def _unindexed_label_scans(plan: str) -> list[str]:
     problems = []
     for index, line in enumerate(lines):
         match = _SCAN.search(line)
-        if not match or match.group("table") not in LABEL_TABLES:
+        if not match or match.group("table") not in conftest.LABEL_TABLES:
             continue
         details = []
         for follower in lines[index + 1 :]:
@@ -320,35 +318,17 @@ def test_the_workload_calls_every_public_data_method():
 )
 async def test_every_emitted_query_reads_its_labels_through_an_index(adapter, seeded, method):
     sent = await _record(adapter, _workload(seeded)[method])
-    statements = _data_statements(adapter, sent)
+    statements = [statement for statement in sent if statement.purpose.is_data]
     assert statements, f"{method} sent no data statement"
     if method in WHOLE_GRAPH_READS:
         return
 
-    for sql, args in statements:
-        plan = _plan(sql, args)
-        assert "Disabled: true" not in plan, f"[{method}] a disabled plan node was needed:\n{sql}\n{plan}"
+    for statement in statements:
+        plan = _plan(statement)
+        shown = f"{statement.text}\n{plan}"
+        assert "Disabled: true" not in plan, f"[{method}] a disabled plan node was needed:\n{shown}"
         problems = _unindexed_label_scans(plan)
-        assert not problems, f"[{method}] label scan without an index:\n{sql}\n{plan}"
-
-
-def _data_statements(adapter, sent) -> list:
-    """The Cypher statements, the edge-id lookups (homelab#332 D5) the edge-text
-    scan (cognee 1.6.11) and the bounded reads (cognee 1.6.12) of ``sent``."""
-    return [
-        (sql, args)
-        for sql, args in sent
-        if sql.startswith("SELECT * FROM ag_catalog.cypher")
-        or sql
-        in (
-            adapter._edge_id_sql,
-            adapter._edge_texts_sql,
-            adapter._edge_texts_probe_sql,
-            adapter._edge_texts_all_sql,
-            adapter._count_relations_sql,
-            adapter._edges_between_sql,
-        )
-    ]
+        assert not problems, f"[{method}] label scan without an index:\n{shown}"
 
 
 # A graph where each end of each edge has GRID edges: GRID sources x GRID targets.
@@ -394,7 +374,7 @@ _IDENTITY_CALLS = {
 }
 
 
-def _analyzed(sql: str, args) -> dict:
+def _analyzed(statement: Statement) -> dict:
     """``EXPLAIN ANALYZE`` of one statement, with the knobs of ``_plan``.
 
     In a transaction that rolls back: the statement runs, and it can be a write.
@@ -403,7 +383,8 @@ def _analyzed(sql: str, args) -> dict:
         with conn.transaction(force_rollback=True):
             for knob in ("enable_seqscan", "enable_hashjoin", "enable_mergejoin"):
                 conn.execute(f"SET LOCAL {knob} = off")
-            return conn.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + sql, args).fetchone()[0][0]["Plan"]
+            explain = "EXPLAIN (ANALYZE, FORMAT JSON) " + statement.text
+            return conn.execute(explain, statement.args).fetchone()[0][0]["Plan"]
 
 
 def _edge_scans(node: dict) -> list:
@@ -429,17 +410,19 @@ async def test_an_edge_identity_reads_only_its_own_edge(adapter, grid, method):
     (2026-11-10): the Cypher identity match of b2709c5 read 300 edge rows for
     20 edges, through ``Edge_end_id_idx``."""
     sent = await _record(adapter, lambda x: _IDENTITY_CALLS[method](x, grid))
-    lookups = [(sql, args) for sql, args in sent if sql == adapter._edge_id_sql]
+    lookups = [statement for statement in sent if statement.purpose is Purpose.EDGE_IDS]
     assert lookups, f"{method} sent no edge-id lookup"
-    by_id = [(sql, args) for sql, args in sent if "WHERE id(r) = e.id" in sql]
+    # Every Cypher statement of these methods matches its edges by graphid.
+    by_id = [statement for statement in sent if statement.purpose is Purpose.CYPHER]
     assert by_id or method == "has_edges", f"{method} sent no match by graphid"
 
-    for sql, args in lookups:
-        scans = _edge_scans(_analyzed(sql, args))
+    for statement in lookups:
+        scans = _edge_scans(_analyzed(statement))
         assert [scan[:2] for scan in scans] == [("Index Scan", "edge_identity")], scans
-        assert scans[0][2] <= len(args[0]), f"[{method}] {scans[0][2]} edge rows for {len(args[0])} edges"
-    for sql, args in by_id:
-        scans = _edge_scans(_analyzed(sql, args))
+        edges = len(statement.args[0])
+        assert scans[0][2] <= edges, f"[{method}] {scans[0][2]} edge rows for {edges} edges"
+    for statement in by_id:
+        scans = _edge_scans(_analyzed(statement))
         assert [scan[:2] for scan in scans] == [("Index Scan", "edge_id_btree")], scans
-        edges = len(json.loads(args[0])["edges"])
+        edges = len(cypher_parameters(statement)["edges"])
         assert scans[0][2] <= edges, f"[{method}] {scans[0][2]} edge rows for {edges} edges"

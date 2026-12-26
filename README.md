@@ -166,7 +166,7 @@ native `UPDATE` does. The `SET` waits for the other commit and then fails with
 production, 9 of 80 batches failed after five attempts, and their nodes and
 edges were lost (homelab#332, D4).
 
-So every node and edge write takes a transaction-level advisory lock for each
+So each locked write takes a transaction-level advisory lock for each
 node id or edge identity, in sorted order, in its first statement
 (`pg_advisory_xact_lock`). A second writer of the same node waits for the first
 commit, and its Cypher statements then read the committed row. An edge locks
@@ -186,6 +186,9 @@ The unique indexes stay. A write that still loses a race (a unique violation, a
 deadlock, a serialization failure, or `XX000` from a writer without the locks,
 such as `remove_belongs_to_set_tags`) runs again, up to five times.
 
+`locked_write` in `statements.py` is the one place of these rules, and each
+locked write calls it. `tests/test_locked_write.py` asserts them there.
+
 ## Coercion
 
 `coercion.py` keeps the rules of the FalkorDB adapter unchanged. Then the
@@ -204,8 +207,9 @@ maps and drops the nulls, for the same form as on FalkorDB.
 ## The plan gate
 
 `tests/test_plans.py` calls every public method on a seeded graph, records each
-statement at the one place the adapter sends SQL, and asks PostgreSQL for the
-plan of exactly that statement with its parameters. With sequential scans, hash
+statement, and asks PostgreSQL for the plan of exactly that statement with its
+parameters. The adapter sends every statement through its statement runner
+(`statements.py`), and the gate records there. With sequential scans, hash
 joins and merge joins disabled, the plan must have no disabled node, and every
 scan of a label table must carry an `Index Cond` or a `Recheck Cond`. A census
 fails when a public method is missing from the workload. Six methods read the
