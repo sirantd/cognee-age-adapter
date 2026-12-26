@@ -23,9 +23,14 @@ import psycopg
 import pytest
 
 from cognee_age_adapter import AGEAdapter
+from cognee_age_adapter.constants import EDGE_LABEL, METADATA_LABEL, NODE_LABEL
 from cognee_age_adapter.statements import Rows, Run, Statement
 
 from statement_runners import ObservedRunner, Observer
+
+# The label tables of a graph: the 3 labels of the adapter and the 2 base tables
+# of AGE. The plan gate and the index test use this name.
+LABEL_TABLES = (NODE_LABEL, EDGE_LABEL, METADATA_LABEL, "_ag_label_vertex", "_ag_label_edge")
 
 HOST = os.getenv("AGE_HOST", "127.0.0.1")
 PORT = int(os.getenv("AGE_PORT", "5432"))
