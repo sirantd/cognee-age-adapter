@@ -24,7 +24,7 @@ if [ -n "${DOCKER_PLATFORM:-}" ]; then
 fi
 
 # The user, PGDATA, PGPORT, shm size and command of the TrueNAS app, read from
-# the running container (ix-postgres-postgres-1) on 2026-11-08.
+# the running container (ix-postgres-postgres-1) on 2026-12-28.
 docker run -d --name "$name" "${platform[@]}" \
   --user 999:999 --shm-size 512m \
   -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=home \
